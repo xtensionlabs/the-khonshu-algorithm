@@ -16,16 +16,19 @@ from eufs_msgs.msg import CarState, ConeArrayWithCovariance
 from geometry_msgs.msg import Point, PoseStamped
 from nav_msgs.msg import Odometry, Path
 from rclpy.node import Node
-from std_msgs.msg import ColorRGBA, Header, String
+from std_msgs.msg import ColorRGBA, Float64MultiArray, Header, MultiArrayDimension, String
 from visualization_msgs.msg import Marker, MarkerArray
 
 from khonshu import (
     Cone,
     ConeColor,
+    GGEnvelope,
     LocalPlanner,
     PlannerConfig,
     StageAConfig,
     StageAPlanner,
+    StageBConfig,
+    StageBPlanner,
     VehicleState,
 )
 
@@ -78,9 +81,19 @@ class CenterlinePreview(Node):
         self.declare_parameter("maximum_cycle_time_ms", 30.0)
         self.declare_parameter("marker_topic", "/khonshu/markers")
         self.declare_parameter("path_topic", "/khonshu/centerline")
+        self.declare_parameter("trajectory_topic", "/khonshu/trajectory")
         self.declare_parameter("status_topic", "/khonshu/debug/status")
         self.declare_parameter("warm_up", True)
         self.declare_parameter("planner_backend", "stage_a")
+        self.declare_parameter("stage_b_maximum_speed_mps", 1.5)
+        self.declare_parameter("stage_b_safety_factor", 0.25)
+        self.declare_parameter("stage_b_maximum_cycle_time_ms", 100.0)
+        self.declare_parameter("stage_b_gg_speed_mps", [0.0, 30.0])
+        self.declare_parameter(
+            "stage_b_gg_max_lateral_accel_mps2", [15.696, 27.856]
+        )
+        self.declare_parameter("stage_b_gg_max_drive_accel_mps2", [3.0, 3.0])
+        self.declare_parameter("stage_b_gg_max_braking_decel_mps2", [10.0, 10.0])
         self.declare_parameter("publish_construction_markers", False)
         self._publish_construction_markers = bool(
             self.get_parameter("publish_construction_markers").value
@@ -99,6 +112,7 @@ class CenterlinePreview(Node):
         self._logged_first_cones = False
         self._logged_first_match = False
         self._logged_first_plan = False
+        self._last_plan_stop_reason = ""
         state_type_name = self.get_parameter("state_type").value
         if state_type_name in {"nav_msgs/Odometry", "odometry"}:
             self._state_message_type = Odometry
@@ -116,9 +130,38 @@ class CenterlinePreview(Node):
             self.get_parameter("maximum_cycle_time_ms").value
         )
         planner_backend = self.get_parameter("planner_backend").value
+        self._stage_b_planner = None
         if planner_backend == "stage_a":
             self._planner = StageAPlanner(
                 StageAConfig(maximum_cycle_time_ms=maximum_cycle_time_ms)
+            )
+            envelope = GGEnvelope(
+                speed_mps=tuple(
+                    self.get_parameter("stage_b_gg_speed_mps").value
+                ),
+                max_lateral_accel_mps2=tuple(
+                    self.get_parameter("stage_b_gg_max_lateral_accel_mps2").value
+                ),
+                max_drive_accel_mps2=tuple(
+                    self.get_parameter("stage_b_gg_max_drive_accel_mps2").value
+                ),
+                max_braking_decel_mps2=tuple(
+                    self.get_parameter("stage_b_gg_max_braking_decel_mps2").value
+                ),
+            )
+            self._stage_b_planner = StageBPlanner(
+                StageBConfig(
+                    envelope=envelope,
+                    maximum_speed_mps=float(
+                        self.get_parameter("stage_b_maximum_speed_mps").value
+                    ),
+                    safety_factor=float(
+                        self.get_parameter("stage_b_safety_factor").value
+                    ),
+                    maximum_cycle_time_ms=float(
+                        self.get_parameter("stage_b_maximum_cycle_time_ms").value
+                    ),
+                )
             )
         elif planner_backend == "fasttube":
             self._planner = LocalPlanner(
@@ -131,6 +174,11 @@ class CenterlinePreview(Node):
         )
         self._path_pub = self.create_publisher(
             Path, self.get_parameter("path_topic").value, 10
+        )
+        self._trajectory_pub = self.create_publisher(
+            Float64MultiArray,
+            self.get_parameter("trajectory_topic").value,
+            10,
         )
         self._status_pub = self.create_publisher(
             String, self.get_parameter("status_topic").value, 10
@@ -247,29 +295,54 @@ class CenterlinePreview(Node):
             self._logged_first_plan = True
             self.get_logger().info(f"Planning centerline from {len(cones)} cones")
         trajectory = self._planner.plan(cones, state)
+        if self._stage_b_planner is not None:
+            trajectory = self._stage_b_planner.plan(trajectory, state.speed_mps)
         if log_plan_result:
             diagnostics = getattr(self._planner, "last_diagnostics", {})
+            stage_b_diagnostics = getattr(
+                self._stage_b_planner, "last_diagnostics", {}
+            )
             self.get_logger().info(
-                f"Centerline plan returned emergency_stop={trajectory.emergency_stop} "
+                f"Trajectory plan returned emergency_stop={trajectory.emergency_stop} "
                 f"reason={trajectory.reason or '<none>'} "
                 f"points={len(trajectory.points)} compute_ms={trajectory.compute_time_ms:.2f} "
-                f"diagnostics={diagnostics}"
+                f"stage_a={diagnostics} stage_b={stage_b_diagnostics}"
             )
         if trajectory.emergency_stop:
+            stop_reason = trajectory.reason or "unspecified"
+            if stop_reason != self._last_plan_stop_reason:
+                stage_b_diagnostics = getattr(
+                    self._stage_b_planner, "last_diagnostics", {}
+                )
+                self.get_logger().warning(
+                    f"Publishing stop trajectory: reason={stop_reason} "
+                    f"stage_b={stage_b_diagnostics.get('result', 'not_run')} "
+                    f"stage_b_compute_ms={stage_b_diagnostics.get('compute_ms', 'na')}"
+                )
+            self._last_plan_stop_reason = stop_reason
             self._publish_path_and_markers(msg.header, cones, state, trajectory)
             diagnostics = getattr(self._planner, "last_diagnostics", {})
+            stage_b_diagnostics = getattr(
+                self._stage_b_planner, "last_diagnostics", {}
+            )
             self._publish_status(
                 f"STOP {trajectory.reason} ({trajectory.compute_time_ms:.2f} ms) "
                 f"tri={diagnostics.get('delaunay_edges', 0)} "
                 f"vor={diagnostics.get('voronoi_vertices', 0)} "
                 f"graph={diagnostics.get('graph_edges', 0)} "
                 f"clearance_m={diagnostics.get('minimum_clearance_m', 'na')} "
-                f"body_clearance_m={diagnostics.get('minimum_body_clearance_m', 'na')}"
+                f"body_clearance_m={diagnostics.get('minimum_body_clearance_m', 'na')} "
+                f"stage_b={stage_b_diagnostics.get('result', 'not_run')} "
+                f"stage_b_compute_ms={stage_b_diagnostics.get('compute_ms', 'na')}"
             )
             return
 
+        self._last_plan_stop_reason = ""
         self._publish_path_and_markers(msg.header, cones, state, trajectory)
         diagnostics = getattr(self._planner, "last_diagnostics", {})
+        stage_b_diagnostics = getattr(
+            self._stage_b_planner, "last_diagnostics", {}
+        )
         self._publish_status(
             f"OK points={len(trajectory.points)} "
             f"compute_ms={trajectory.compute_time_ms:.2f} "
@@ -278,8 +351,32 @@ class CenterlinePreview(Node):
             f"graph={diagnostics.get('graph_edges', 0)} "
             f"nodes={diagnostics.get('selected_nodes', 0)} "
             f"clearance_m={diagnostics.get('minimum_clearance_m', 'na')} "
-            f"body_clearance_m={diagnostics.get('minimum_body_clearance_m', 'na')}"
+            f"body_clearance_m={diagnostics.get('minimum_body_clearance_m', 'na')} "
+            f"stage_b={stage_b_diagnostics.get('result', 'not_run')} "
+            f"stage_b_compute_ms={stage_b_diagnostics.get('compute_ms', 'na')} "
+            f"speed_min_mps={stage_b_diagnostics.get('minimum_speed_mps', 'na')} "
+            f"speed_max_mps={stage_b_diagnostics.get('maximum_speed_mps', 'na')}"
         )
+
+    @staticmethod
+    def _trajectory_message(stamp, points) -> Float64MultiArray:
+        """Encode XY and speed rows atomically with the source stamp."""
+
+        message = Float64MultiArray()
+        label = f"khonshu_stage_b_trajectory_v1:{stamp.sec}:{stamp.nanosec}"
+        count = len(points)
+        message.layout.dim = [
+            MultiArrayDimension(label=label, size=count, stride=count * 3),
+            MultiArrayDimension(
+                label="x_m,y_m,target_speed_mps", size=3, stride=3
+            ),
+        ]
+        message.data = [
+            value
+            for x, y, speed in points
+            for value in (float(x), float(y), float(speed))
+        ]
+        return message
 
     def _publish_status(self, value: str) -> None:
         message = String()
@@ -294,6 +391,7 @@ class CenterlinePreview(Node):
         empty_path = Path()
         empty_path.header = Header(stamp=stamp, frame_id=self._map_frame)
         self._path_pub.publish(empty_path)
+        self._trajectory_pub.publish(self._trajectory_message(stamp, []))
         self._publish_status(f"STOP {reason}")
 
     def _publish_path_and_markers(self, input_header, cones, state, trajectory) -> None:
@@ -312,6 +410,15 @@ class CenterlinePreview(Node):
             pose.pose.orientation.w = math.cos(0.5 * yaw)
             path_msg.poses.append(pose)
         self._path_pub.publish(path_msg)
+        self._trajectory_pub.publish(
+            self._trajectory_message(
+                input_header.stamp,
+                [
+                    (point.x, point.y, point.target_speed_mps)
+                    for point in trajectory.points
+                ],
+            )
+        )
 
         markers = []
         for marker_id, (field_name, color, rgb) in enumerate(COLOR_GROUPS):

@@ -15,8 +15,14 @@ EUFS / FSDS / real-car adapter
   cost-based Dijkstra route search
   spline + cone, vehicle-footprint, and boundary checks
               |
+ Validated centerline trajectory
+             |
+   StageBPlanner (core)
+ curvature + speed-dependent G-G
+ forward braking / acceleration passes
+             |
  Trajectory (global-frame x/y, s,
-             curvature, target speed)
+        curvature, target speed)
               |
    simulator or vehicle controller
 ```
@@ -25,7 +31,7 @@ The core has no ROS dependency. It accepts cone locations and vehicle pose in a 
 
 ## Repository topology and extension points
 
-The `khonshu` package keeps shared data types and planning algorithms independent from ROS. Stage A is split by responsibility so a change to one planning step has a narrow home:
+The `khonshu` package keeps shared data types and planning algorithms independent from ROS. Stages A and B are split by responsibility so a change to one planning step has a narrow home:
 
 | Module | Responsibility |
 |---|---|
@@ -36,11 +42,15 @@ The `khonshu` package keeps shared data types and planning algorithms independen
 | `src/khonshu/stage_a/safety.py` | Swept-footprint clearance and track-section checks |
 | `src/khonshu/stage_a/smoothing.py` | Cubic spline and checked polyline sampling |
 | `src/khonshu/stage_a/planner.py` | Stage A orchestration and the public `StageAPlanner` API |
+| `src/khonshu/stage_b/config.py` | Vehicle envelope and Stage B runtime settings |
+| `src/khonshu/stage_b/geometry.py` | Validated trajectory checks and geometric distance parameterization |
+| `src/khonshu/stage_b/velocity_profile.py` | Curvature caps and G-G constrained forward/backward passes |
+| `src/khonshu/stage_b/planner.py` | Stage B orchestration and public `StageBPlanner` API |
 | `ros2/khonshu_eufs/` | ROS message conversion, live diagnostics, pure-pursuit validation, and RViz setup |
 
-Import `StageAConfig` and `StageAPlanner` from `khonshu` or `khonshu.stage_a`; both remain stable public entry points. Add new topology proposals in `stage_a/topology.py`, search policies in `stage_a/search.py`, safety rules in `stage_a/safety.py`, and interpolation methods in `stage_a/smoothing.py`. Keep shared trajectory types in `types.py` and ROS-specific code in the adapter directory.
+Import `StageAConfig` and `StageAPlanner` from `khonshu` or `khonshu.stage_a`; both remain stable public entry points. Stage B's `GGEnvelope`, `StageBConfig`, and `StageBPlanner` are available from `khonshu` or `khonshu.stage_b`. Add new topology proposals in `stage_a/topology.py`, search policies in `stage_a/search.py`, safety rules in `stage_a/safety.py`, and interpolation methods in `stage_a/smoothing.py`. Keep shared trajectory types in `types.py` and ROS-specific code in the adapter directory.
 
-Stage B speed profiling should be a separate module that consumes a validated Stage A trajectory and returns adjusted target speeds. It must not change Stage A's centerline search or weaken its stop behavior. A future Stage C global racing-line optimizer can use the same adapter and trajectory boundary without coupling its optimization code to ROS.
+Stage B is a separate ROS-independent module that consumes a validated Stage A trajectory and measured vehicle speed, then returns a feasible curvature- and G-G-limited speed profile. It preserves Stage A's path geometry and stop behavior. See the [Stage B v0.2 design and implementation contract](stage_b.md). A later corridor-constrained racing-line optimizer can use the same portable trajectory boundary without coupling optimization code to ROS.
 
 ## Stage A — track geometry and centerline
 
@@ -54,19 +64,19 @@ Stage B speed profiling should be a separate module that consumes a validated St
 
 The KIT winning-team paper supports Delaunay filtering, boundary inference, cross-track midpoint control points, and spline smoothing. Voronoi support and explicit cost-based centerline search are additions in our branch, not methods attributed to that paper. See the [reference index](REFERENCES.md) and the paper saved in `docs/`.
 
-## v0.1 limits and EUFS validation
+## Stage A v0.1 limits and EUFS integration
 
-- Stage A uses a constant 1.0 m/s target speed. The EUFS pure-pursuit validation node is separately capped at 0.8 m/s and publishes `AckermannDriveStamped` to `/cmd` in velocity mode.
+- Stage A retains a constant baseline target speed. Stage B replaces it with a curvature- and G-G-constrained profile in the EUFS adapter; the conservative integration cap is 1.5 m/s.
 - The planner enforces a configurable 0.8 m centerline clearance and a rectangular swept-footprint check. The footprint dimensions are a conservative v0.1 model and should be matched to the EUFS collision mesh and measured car before hardware use; these checks are not a complete vehicle safety case.
 - The default planning deadline is 30 ms. The check runs after computation, so a consumer must stop on an empty or stale path. The EUFS follower does this and also stops on stale odometry.
-- `run_eufs_stage_a_lap.sh` starts the visible EUFS rectangle course, the Stage A planner, and the low-speed follower. Orange cones are collision obstacles, not track-boundary samples, so displaced apex markers cannot attract the centerline. RViz opens by default and shows the planner's Delaunay, Voronoi, midpoint, candidate graph, and selected Dijkstra route markers; set `KHONSHU_SHOW_RVIZ=0` to disable it. The follower uses a shorter 1.0 m lookahead to reduce corner cutting. The helper uses a 200 ms cycle deadline to tolerate WSL GUI scheduling, while the planner default remains 30 ms. It exits after the vehicle returns near its start pose after a minimum travel distance, or reports a timeout. The test is a simulator integration result only.
+- `run_eufs_stage_a_lap.sh` starts EUFS with Stage A, Stage B, and the profile-driven follower. It defaults to the smaller `small_track` course; set `KHONSHU_EUFS_TRACK=rectangle` to replay the clean baseline or select another installed track. Set `KHONSHU_STAGE_A_BUDGET_MS` to tune the Stage A deadline for that course. RViz opens by default and shows the planner's Delaunay, Voronoi, midpoint, candidate graph, and selected Dijkstra route markers; set `KHONSHU_SHOW_RVIZ=0` to disable it. The follower uses a 1.0 m steering lookahead and a separate 0.6 m speed preview. The EUFS run is a simulator integration result only.
 - `LocalPlanner` retains the MIT-licensed FaSTTUBe pipeline for branch comparison. It is not silently used as a fallback when Stage A rejects a plan.
 
 ## Later stages
 
 1. **Robust topology:** add deterministic boundary-pair/backtracking search with explicit lane-width and turn constraints; replay real perception logs with false positives, missing boundaries, and color errors. Compare with the current radius/Delaunay graph and FaSTTUBe.
-2. **Dynamics and speed:** add a friction/G-G constrained forward-backward velocity pass, braking feasibility, and vehicle-specific limits.
-3. **Global mapping and racing line:** after localisation and loop closure are reliable, evaluate minimum-curvature/minimum-time optimization with track-boundary constraints and OSQP.
+2. **Dynamics and speed:** Stage B v0.2 implements curvature limits and a configurable speed-indexed G-G forward/backward velocity pass. It passed focused core tests and a clean conservative EUFS rectangle lap. Curved-course stops and envelope calibration remain recorded in [Stage B](stage_b.md).
+3. **Corridor-constrained trajectory shaping:** Stage C v0.3 will expose a track corridor, optimize a low-curvature line within verified cone and vehicle-footprint limits, then rerun Stage B on the shaped path. See the [Stage C handoff](stage_c.md). Global mapping and loop closure remain later work.
 4. **Portability:** replay identical serialized cone/state inputs through EUFS, FSDS, and hardware adapters and compare path geometry, stop decisions, latency, and collision outcomes.
 
-The winning-team report describes a larger stack that also includes mapping, a G-G-aware velocity profile, and minimum-curvature trajectory optimization. Those are later-stage capabilities; they are not claimed for this Stage A v0.1 planner.
+The winning-team report describes a larger stack that includes mapping, G-G-aware velocity profiling, and minimum-curvature trajectory optimization. Stage B implements the first speed-profile baseline; mapping and corridor-constrained minimum-curvature optimization remain later work. These capabilities are not claimed for the Stage A v0.1 planner.

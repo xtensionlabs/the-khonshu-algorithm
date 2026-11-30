@@ -39,12 +39,12 @@ else:
     print("Waypoints:", len(trajectory.points))
 ```
 
-Positions are meters in a right-handed frame (`x` forward, `y` left); yaw is radians counter-clockwise from +x. The planner searches in a vehicle-aligned frame and returns the accepted path in the input frame. Stage A uses a constant 1.0 m/s target speed and a default 30 ms planning deadline. The EUFS follower is separately limited to 0.8 m/s.
+Positions are meters in a right-handed frame (`x` forward, `y` left); yaw is radians counter-clockwise from +x. The planner searches in a vehicle-aligned frame and returns the accepted path in the input frame. Stage A supplies a safety-checked centerline; the ROS-independent Stage B module assigns curvature- and G-G-limited target speeds. The conservative EUFS integration uses a 1.5 m/s cap. See [Stage B design and status](docs/stage_b.md).
 
 ## Run and compare
 
 ```powershell
-python -m pytest tests/test_stage_a.py -q
+python -m pytest tests/test_stage_a.py tests/test_stage_b.py -q
 python examples/visualize_synthetic.py --planner stage_a --scenario false_positives
 python examples/visualize_full_circuit_3d.py
 python examples/benchmark_synthetic.py --planner stage_a --iterations 50
@@ -52,7 +52,7 @@ python examples/benchmark_synthetic.py --planner stage_a --iterations 50
 
 The full-circuit visualization replays the local Stage A planner at poses around a synthetic closed course and saves `artifacts/full-circuit-3d.png` plus a self-contained, rotatable `artifacts/full-circuit-3d.html`. Cone height is shown for perspective; track geometry and Delaunay triangulation remain in the XY plane.
 
-For the visible EUFS rectangle lap, run `bash ros2/khonshu_eufs/run_eufs_stage_a_lap.sh` from the repository root in WSL. The helper opens Gazebo and RViz as two windows by default. RViz shows the live Delaunay mesh, Voronoi ridges, cross-sections, center candidates, graph, selected Dijkstra route, cones, and centerline. Set `KHONSHU_SHOW_RVIZ=0` only when you want a Gazebo-only run. The follower uses a 1.0 m lookahead to reduce corner cutting. After a successful lap, the helper leaves both windows open for 10 seconds; adjust this with `KHONSHU_POST_LAP_HOLD_S`. See [testing instructions](docs/testing.md), [architecture and limits](docs/architecture.md), and the [research reference index](docs/REFERENCES.md).
+For the visible EUFS run, execute `bash ros2/khonshu_eufs/run_eufs_stage_a_lap.sh` from the repository root in WSL. It defaults to the curved `small_track` course and opens Gazebo and RViz as two windows. Set `KHONSHU_EUFS_TRACK=rectangle` to replay the clean low-speed baseline, or select another installed course. Set `KHONSHU_STAGE_A_BUDGET_MS` to tune planning time for the selected track, and `KHONSHU_SHOW_RVIZ=0` to disable RViz. The follower uses a 1.0 m steering lookahead and a separate 0.6 m speed preview. See [testing instructions](docs/testing.md), [architecture and limits](docs/architecture.md), the [Stage B status](docs/stage_b.md), and the [Stage C handoff](docs/stage_c.md).
 
 The local FaSTTUBe source provenance and license are recorded in `third_party/ft-fsd-path-planning/UPSTREAM.md`. Its output is not a silent fallback: Stage A rejects an invalid plan by returning an empty trajectory and an explicit stop reason.
 
@@ -69,10 +69,15 @@ src/khonshu/
     safety.py              vehicle footprint and track-section checks
     smoothing.py           cubic spline and checked polyline sampling
     planner.py             Stage A pipeline orchestration
+  stage_b/
+    config.py              vehicle envelope and profile settings
+    geometry.py            trajectory validation and distance parameterization
+    velocity_profile.py    curvature and G-G constrained speed profile
+    planner.py             Stage B pipeline orchestration
 ros2/khonshu_eufs/         EUFS adapters, follower, launch scripts, RViz config
 tests/                     deterministic planner and geometry checks
 examples/                  synthetic visualizations and benchmarks
 docs/                      architecture, setup, validation, and references
 ```
 
-Import stable core types and planners from `khonshu`. Keep ROS message handling in `ros2/`; keep algorithm stages ROS-independent under `src/khonshu/`. Future speed profiling belongs in a separate Stage B module that consumes a validated Stage A trajectory.
+Import stable core types and planners from `khonshu`. Keep ROS message handling in `ros2/`; keep algorithm stages ROS-independent under `src/khonshu/`. Stage C's next planned step is a portable corridor contract for checked racing-line shaping; its handoff records the required geometry, validation, and fallback behavior.

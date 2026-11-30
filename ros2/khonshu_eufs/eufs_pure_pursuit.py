@@ -10,9 +10,9 @@ import rclpy
 from ackermann_msgs.msg import AckermannDriveStamped
 from eufs_msgs.msg import CanState
 from eufs_msgs.srv import SetCanState
-from nav_msgs.msg import Odometry, Path
+from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from std_msgs.msg import String
+from std_msgs.msg import Float64MultiArray, String
 
 
 def _yaw_from_quaternion(rotation) -> float:
@@ -27,17 +27,17 @@ def _stamp_seconds(stamp) -> float:
 
 
 class EufsPurePursuit(Node):
-    """Follow the published Stage A path and stop on stale or invalid input."""
+    """Follow the Stage B path and stop on stale or invalid input."""
 
     def __init__(self) -> None:
-        super().__init__("khonshu_eufs_stage_a_follower")
-        self.declare_parameter("path_topic", "/khonshu/centerline")
+        super().__init__("khonshu_eufs_stage_b_follower")
+        self.declare_parameter("trajectory_topic", "/khonshu/trajectory")
         self.declare_parameter("state_topic", "/ground_truth/odom")
         self.declare_parameter("command_topic", "/cmd")
         self.declare_parameter("status_topic", "/khonshu/control/status")
         self.declare_parameter("wheelbase_m", 1.55)
-        self.declare_parameter("speed_mps", 0.8)
         self.declare_parameter("lookahead_m", 1.6)
+        self.declare_parameter("speed_preview_m", 0.6)
         self.declare_parameter("maximum_steering_angle_rad", 0.45)
         self.declare_parameter("path_timeout_s", 0.8)
         self.declare_parameter("state_timeout_s", 0.5)
@@ -48,8 +48,8 @@ class EufsPurePursuit(Node):
         self.declare_parameter("control_frequency_hz", 20.0)
 
         self._wheelbase = float(self.get_parameter("wheelbase_m").value)
-        self._speed = float(self.get_parameter("speed_mps").value)
         self._lookahead = float(self.get_parameter("lookahead_m").value)
+        self._speed_preview = float(self.get_parameter("speed_preview_m").value)
         self._maximum_steering = float(
             self.get_parameter("maximum_steering_angle_rad").value
         )
@@ -64,8 +64,8 @@ class EufsPurePursuit(Node):
         frequency = float(self.get_parameter("control_frequency_hz").value)
         for name, value in (
             ("wheelbase_m", self._wheelbase),
-            ("speed_mps", self._speed),
             ("lookahead_m", self._lookahead),
+            ("speed_preview_m", self._speed_preview),
             ("maximum_steering_angle_rad", self._maximum_steering),
             ("path_timeout_s", self._path_timeout),
             ("state_timeout_s", self._state_timeout),
@@ -77,8 +77,9 @@ class EufsPurePursuit(Node):
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be finite and positive")
 
-        self._path_xy: list[tuple[float, float]] = []
-        self._path_stamp_s: float | None = None
+        self._trajectory_xy: list[tuple[float, float]] | None = None
+        self._trajectory_speeds_mps: list[float] | None = None
+        self._trajectory_stamp_s: float | None = None
         self._state: tuple[float, float, float] | None = None
         self._state_stamp_s: float | None = None
         self._start_xy: tuple[float, float] | None = None
@@ -107,9 +108,9 @@ class EufsPurePursuit(Node):
             10,
         )
         self.create_subscription(
-            Path,
-            self.get_parameter("path_topic").value,
-            self._on_path,
+            Float64MultiArray,
+            self.get_parameter("trajectory_topic").value,
+            self._on_trajectory,
             10,
         )
         self.create_subscription(
@@ -133,7 +134,7 @@ class EufsPurePursuit(Node):
         self._mission_client = self.create_client(SetCanState, "/ros_can/set_mission")
         self.create_timer(1.0 / frequency, self._control_tick)
         self.get_logger().info(
-            "Stage A follower armed: low-speed velocity commands, stale input stops, "
+            "Stage B follower armed: path-profile velocity commands, stale input stops, "
             f"lap detection={'on' if self._lap_enabled else 'off'}"
         )
 
@@ -141,12 +142,44 @@ class EufsPurePursuit(Node):
     def finished(self) -> bool:
         return self._finished
 
-    def _on_path(self, msg: Path) -> None:
-        self._path_xy = [
-            (float(pose.pose.position.x), float(pose.pose.position.y))
-            for pose in msg.poses
-        ]
-        self._path_stamp_s = _stamp_seconds(msg.header.stamp)
+    def _on_trajectory(self, msg: Float64MultiArray) -> None:
+        self._trajectory_xy = None
+        self._trajectory_speeds_mps = None
+        self._trajectory_stamp_s = None
+        if len(msg.layout.dim) != 2:
+            return
+        point_dimension, field_dimension = msg.layout.dim
+        fields = point_dimension.label.split(":")
+        if (
+            len(fields) != 3
+            or fields[0] != "khonshu_stage_b_trajectory_v1"
+            or field_dimension.label != "x_m,y_m,target_speed_mps"
+        ):
+            return
+        try:
+            stamp_s = float(int(fields[1])) + float(int(fields[2])) * 1e-9
+            values = [float(value) for value in msg.data]
+        except (TypeError, ValueError, OverflowError):
+            return
+        if (
+            not math.isfinite(stamp_s)
+            or point_dimension.size < 0
+            or point_dimension.stride != point_dimension.size * 3
+            or field_dimension.size != 3
+            or field_dimension.stride != 3
+            or msg.layout.data_offset != 0
+            or len(values) != point_dimension.size * 3
+            or not all(math.isfinite(value) for value in values)
+        ):
+            return
+        rows = [values[index : index + 3] for index in range(0, len(values), 3)]
+        points = [(row[0], row[1]) for row in rows]
+        speeds = [row[2] for row in rows]
+        if not all(speed >= 0.0 for speed in speeds):
+            return
+        self._trajectory_xy = points
+        self._trajectory_speeds_mps = speeds
+        self._trajectory_stamp_s = stamp_s
 
     def _on_state(self, msg: Odometry) -> None:
         stamp_s = _stamp_seconds(msg.header.stamp)
@@ -233,7 +266,9 @@ class EufsPurePursuit(Node):
         self._publish_command(0.0)
         self._publish_status(f"STOP {reason} distance_m={self._distance_m:.2f}")
         if reason != self._last_stop_reason:
-            self.get_logger().warning(f"Follower stopped: {reason}")
+            self.get_logger().warning(
+                f"Follower stopped: {reason}; planner_status='{self._planner_status}'"
+            )
             self._last_stop_reason = reason
 
     def _control_tick(self) -> None:
@@ -247,11 +282,15 @@ class EufsPurePursuit(Node):
         if now_s - self._state_stamp_s > self._state_timeout:
             self._stop("stale_odometry")
             return
-        if not self._path_xy or self._path_stamp_s is None:
-            self._stop("waiting_for_valid_path")
+        if (
+            not self._trajectory_xy
+            or self._trajectory_speeds_mps is None
+            or self._trajectory_stamp_s is None
+        ):
+            self._stop("waiting_for_valid_trajectory")
             return
-        if now_s - self._path_stamp_s > self._path_timeout:
-            self._stop("stale_path")
+        if now_s - self._trajectory_stamp_s > self._path_timeout:
+            self._stop("stale_trajectory")
             return
 
         if self._lap_enabled and self._run_start_s is not None:
@@ -284,7 +323,7 @@ class EufsPurePursuit(Node):
             return
 
         x, y, yaw = self._state
-        points = self._path_xy
+        points = self._trajectory_xy
         nearest_index = min(
             range(len(points)),
             key=lambda index: math.hypot(points[index][0] - x, points[index][1] - y),
@@ -297,14 +336,30 @@ class EufsPurePursuit(Node):
             self._stop("path_too_far_from_vehicle")
             return
 
-        target = points[nearest_index]
+        target_index = nearest_index
+        target = points[target_index]
         accumulated = 0.0
         for index in range(nearest_index + 1, len(points)):
             previous = points[index - 1]
             current = points[index]
-            accumulated += math.hypot(current[0] - previous[0], current[1] - previous[1])
+            accumulated += math.hypot(
+                current[0] - previous[0], current[1] - previous[1]
+            )
+            target_index = index
             target = current
             if accumulated >= self._lookahead:
+                break
+
+        speed_target_index = nearest_index
+        speed_preview_distance = 0.0
+        for index in range(nearest_index + 1, len(points)):
+            previous = points[index - 1]
+            current = points[index]
+            speed_preview_distance += math.hypot(
+                current[0] - previous[0], current[1] - previous[1]
+            )
+            speed_target_index = index
+            if speed_preview_distance >= self._speed_preview:
                 break
 
         dx, dy = target[0] - x, target[1] - y
@@ -321,10 +376,16 @@ class EufsPurePursuit(Node):
             max(target_distance, self._lookahead * 0.5),
         )
         steering = max(-self._maximum_steering, min(self._maximum_steering, steering))
-        self._publish_command(self._speed, steering)
+        # The Stage B profile starts at measured speed, so command a short
+        # distance ahead to allow acceleration from rest. Keep this preview
+        # shorter than the steering lookahead to avoid early corner-exit speed.
+        target_speed_mps = self._trajectory_speeds_mps[speed_target_index]
+        self._publish_command(target_speed_mps, steering)
         self._last_stop_reason = ""
         self._publish_status(
-            f"TRACKING speed_mps={self._speed:.2f} steering_rad={steering:.3f} "
+            f"TRACKING target_speed_mps={target_speed_mps:.2f} "
+            f"steering_rad={steering:.3f} "
+            f"target_distance_m={target_distance:.3f} "
             f"distance_m={self._distance_m:.2f}"
         )
         wall_now = time.monotonic()
@@ -332,7 +393,9 @@ class EufsPurePursuit(Node):
             self.get_logger().info(
                 f"TRACKING x={x:.2f} y={y:.2f} yaw={yaw:.2f} "
                 f"measured_speed_mps={self._measured_speed_mps:.2f} "
-                f"commanded_speed_mps={self._speed:.2f} steering_rad={steering:.3f} "
+                f"commanded_speed_mps={target_speed_mps:.2f} "
+                f"steering_rad={steering:.3f} "
+                f"target_distance_m={target_distance:.3f} "
                 f"distance_m={self._distance_m:.2f} points={len(points)} "
                 f"planner_status='{self._planner_status}'"
             )

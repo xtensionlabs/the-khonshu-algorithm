@@ -13,6 +13,8 @@ ROS_ENV_SCRIPT="${KHONSHU_ROS_ENV_SCRIPT:-${HOME}/fsds_ws/scripts/ros_env.sh}"
 EUFS_WORKSPACE="${KHONSHU_EUFS_WS:-${HOME}/eufs_ws}"
 KHONSHU_PYTHON_ENV="${KHONSHU_PYTHON_ENV:-${HOME}/.venvs/khonshu}"
 EUFS_LAUNCH_FILE="${EUFS_WORKSPACE}/src/eufs_sim/eufs_launcher/launch/simulation.launch.py"
+EUFS_TRACK="${KHONSHU_EUFS_TRACK:-small_track}"
+STAGE_A_BUDGET_MS="${KHONSHU_STAGE_A_BUDGET_MS:-500.0}"
 if [[ "${SHOW_RVIZ}" == "1" ]]; then
   PUBLISH_CONSTRUCTION=true
 fi
@@ -58,9 +60,10 @@ export EUFS_MASTER="${EUFS_WORKSPACE}"
 export PYTHONPATH="${REPO_ROOT}/src:${PYTHONPATH:-}"
 export PYTHONUNBUFFERED=1
 
-echo "Starting visible EUFS rectangle course in velocity command mode..."
+echo "Starting visible EUFS ${EUFS_TRACK} course in velocity command mode..."
+echo "Stage A planning deadline: ${STAGE_A_BUDGET_MS} ms"
 setsid ros2 launch "${EUFS_LAUNCH_FILE}" \
-  track:=rectangle gazebo_gui:=true rviz:=false publish_gt_tf:=true \
+  track:="${EUFS_TRACK}" gazebo_gui:=true rviz:=false publish_gt_tf:=true \
   pub_ground_truth:=true commandMode:=velocity launch_group:=no_perception \
   show_rqt_gui:=false &
 SIM_PID=$!
@@ -83,9 +86,13 @@ setsid bash "${SCRIPT_DIR}/run_preview.sh" --ros-args \
   -p map_frame:=map \
   -p base_frame:=base_footprint \
   -p planner_backend:=stage_a \
+  -p trajectory_topic:=/khonshu/trajectory \
+  -p stage_b_maximum_speed_mps:=1.5 \
+  -p stage_b_safety_factor:=0.25 \
+  -p stage_b_maximum_cycle_time_ms:=100.0 \
   -p warm_up:=false \
   -p publish_construction_markers:=${PUBLISH_CONSTRUCTION} \
-  -p maximum_cycle_time_ms:=200.0 &
+  -p maximum_cycle_time_ms:="${STAGE_A_BUDGET_MS}" &
 PREVIEW_PID=$!
 
 if [[ "${SHOW_RVIZ}" == "1" ]]; then
@@ -97,14 +104,14 @@ else
   echo "RViz disabled for this run; the visible Gazebo course remains open."
 fi
 
-echo "Starting low-speed pure pursuit on /cmd; it exits after one lap or timeout..."
+echo "Starting profile-driven pure pursuit on /cmd; it exits after one lap or timeout..."
 setsid python3 "${SCRIPT_DIR}/eufs_pure_pursuit.py" --ros-args \
   -p use_sim_time:=true \
-  -p path_topic:=/khonshu/centerline \
+  -p trajectory_topic:=/khonshu/trajectory \
   -p state_topic:=/ground_truth/odom \
   -p command_topic:=/cmd \
-  -p speed_mps:=0.8 \
   -p lookahead_m:=1.0 \
+  -p speed_preview_m:=0.6 \
   -p lap_detection_enabled:=true \
   -p minimum_lap_distance_m:=20.0 \
   -p lap_timeout_s:=160.0 &

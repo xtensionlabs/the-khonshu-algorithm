@@ -40,3 +40,8 @@ class SearchResult:
     route_cost: float
     edge_count: int
     graph_edges_local: tuple[Segment2D, ...]
+    start_candidates: int = 0
+    reachable_states: int = 0
+    goal_candidates: int = 0
+    start_distance_candidates: int = 0
+    start_heading_candidates: int = 0

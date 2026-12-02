@@ -9,6 +9,7 @@ description = "ROS-independent path planning core for Strathmore Racing FS-AI DD
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
+    "clarabel>=0.9,<1",
     "icecream>=2,<3",
     "numba>=0.59,<1",
     "numpy>=1.25,<3",
@@ -19,15 +20,13 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=7.4,<9"]
+osqp = ["osqp>=0.6,<2"]
 visualize = ["matplotlib>=3.7,<4"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["khonshu*", "fsd_path_planning*"]
 namespaces = true
-
-[tool.setuptools.package-data]
-fsd_path_planning = ["**/*.json", "**/*.ipynb"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

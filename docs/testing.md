@@ -13,6 +13,15 @@ python examples/benchmark_synthetic.py --planner stage_a --iterations 50
 
 The Stage A cases cover straight and turning tracks, a missing boundary, unknown cone colors, false positives, frame transforms, vehicle-footprint clearance, route evidence, and explicit stop behavior. The Stage B suite covers trajectory validation, curvature speed limits, acceleration/braking passes, G-G feasibility, and Stage A stop propagation. The six focused Stage B tests passed during v0.2 implementation.
 
+## Stage C offline checks
+
+```powershell
+python -m pytest tests/test_stage_c.py tests/test_stage_c_mppi.py -q
+python examples/benchmark_stage_c.py --cycles 80
+```
+
+`test_stage_c.py` covers the corridor contract (closure gate, malformed/inconsistent data), spline operators and the analytic curvature Jacobian, circle and stadium racing lines, C2 seam continuity, an independent 0.02 m footprint re-check, narrow-corridor / impossible-curvature / solver-failure / bound-ignoring-solver / deadline failures, solver adapters, and the Stage C → Stage B chain with explicit stops. `test_stage_c_mppi.py` covers determinism, line tracking, avoiding an injected cone (the same scenario without the obstacle collides), disturbance recovery, an unstoppable wall being reported rather than published, deadline expiry, and Stage B re-profiling of local geometry. The benchmark prints measured runtimes for the machine it runs on; no simulator is involved.
+
 ## Full-circuit geometry view
 
 Install the optional visualization dependency with `python -m pip install -e "[visualize]"`, then run:
@@ -23,7 +32,7 @@ python examples/visualize_full_circuit_3d.py
 
 This creates `artifacts/full-circuit-3d.png` and a self-contained, rotatable `artifacts/full-circuit-3d.html` from a deterministic closed course. Stage A is replayed at poses around the course with an 18 m observation window, keeping far-side cones out of each local triangulation. The output overlays safety-validated centerline segments and Delaunay edges on the dummy cones. The track remains planar and triangulation is computed in XY; cone height is shown for perspective. This is a geometry visualization, not a full-lap vehicle simulation.
 
-## EUFS Stage A + B integration in WSL
+## EUFS integration in WSL
 
 The WSL environment needs ROS 2 with Gazebo/RViz GUI support (WSLg or an X server), the built EUFS workspace, and a Python environment with the project and ROS message dependencies. The launcher defaults to:
 
@@ -31,9 +40,11 @@ The WSL environment needs ROS 2 with Gazebo/RViz GUI support (WSLg or an X serve
 - EUFS workspace: `~/eufs_ws`
 - Python environment: `~/.venvs/khonshu`
 - EUFS track: `small_track`
+- default backend: `stage_a_then_c` (two laps)
 - Stage A cycle deadline: `500 ms`
+- Stage C MPPI: 256 samples, 1.5 s horizon, 50 ms hard deadline
 
-Override paths with `KHONSHU_ROS_ENV_SCRIPT`, `KHONSHU_EUFS_WS`, and `KHONSHU_PYTHON_ENV`. Choose a track with `KHONSHU_EUFS_TRACK`; use `rectangle` for the conservative clean-lap baseline. Set `KHONSHU_STAGE_A_BUDGET_MS` to tune the planner deadline for that track. This value is a planning deadline, not a fixed simulator or controller cycle cap. Set `KHONSHU_SHOW_RVIZ=0` to skip RViz, and `KHONSHU_POST_LAP_HOLD_S=0` to skip the post-lap display hold.
+Override paths with `KHONSHU_ROS_ENV_SCRIPT`, `KHONSHU_EUFS_WS`, and `KHONSHU_PYTHON_ENV`. Choose a track with `KHONSHU_EUFS_TRACK`; use `rectangle` for the conservative baseline. The default `stage_a_then_c` strategy runs Stage A on lap one and requests Stage C on lap two only if lap one completes without planner/follower stops or sampled cone contact. Select `stage_a`, `stage_c`, or `fasttube` with `KHONSHU_EUFS_PLANNER_BACKEND` for a one-lap run. Set `KHONSHU_STAGE_A_BUDGET_MS` to tune the Stage A deadline; it is not a simulator or controller cycle cap. Set `KHONSHU_STAGE_C_MPPI_SAMPLES`, `KHONSHU_STAGE_C_MPPI_HORIZON_S`, and `KHONSHU_STAGE_C_MPPI_DEADLINE_MS` to tune C2. RViz can be disabled with `KHONSHU_SHOW_RVIZ=0`; `KHONSHU_POST_LAP_HOLD_S=0` skips the final display hold.
 
 From the repository root in WSL, launch the visible simulator run with:
 
@@ -41,7 +52,9 @@ From the repository root in WSL, launch the visible simulator run with:
 bash ros2/khonshu_eufs/run_eufs_stage_a_lap.sh
 ```
 
-The helper starts EUFS in velocity-command mode, the Stage A planner followed by the Stage B speed profiler, RViz construction markers, and a profile-driven pure-pursuit follower. The conservative profile cap is 1.5 m/s with a 0.25 G-G safety factor. The follower uses a 1.0 m steering lookahead and samples target speed 0.6 m along the path. It stops on an empty or stale trajectory, stale odometry, invalid input, or infeasible plan. A stop reason is a safety decision to inspect, not a successful lap.
+The helper starts EUFS in velocity-command mode, RViz, the selected planner, and a profile-driven pure-pursuit follower. In the default two-lap mode, the follower requests Stage C at the lap-one seam only when the lap was clean, then waits for a valid Stage C trajectory before moving again. The conservative profile cap is 1.5 m/s with a 0.25 G-G safety factor. The follower uses a 1.5 m base steering lookahead, scaled with measured speed, and samples target speed 0.6 m along the path. It stops on an empty or stale trajectory, stale odometry, invalid input, planner deadline, sampled cone contact, or infeasible plan. A stop reason is a safety decision to inspect, not a successful lap. The MPPI deadline is 50 ms by default; the selected settings do not establish 20 Hz timing.
+
+For repeated tuning runs, set `KHONSHU_EUFS_KEEP_SIMULATOR=1` on the first invocation so the runner stops only the planner and leaves Gazebo open. Start later attempts with `KHONSHU_EUFS_REUSE_SIMULATOR=1`; add `KHONSHU_EUFS_RESET_WORLD=1` to reset the car and world before restarting the planner. Lap timeouts use wall time so Gazebo's accelerated simulation clock during global line setup does not consume the driving timeout. The simulator log for a kept session is saved in that run's output folder.
 
 Useful topics:
 
@@ -57,4 +70,4 @@ Useful topics:
 - The smaller curved `small_track` run stopped around 19 m. Logged reasons included Stage B `initial_speed_exceeds_vehicle_limit`, Stage A `no_connected_forward_route`, and intermittent `state_timestamp_mismatch`. It did not complete a clean curved lap.
 - Earlier planner samples were 927 ms for a 55-cone `comp_2021` plan and 349 ms for a 51-cone `peanut` plan. Those results motivated the track-configurable planning deadline; they are not a universal cycle-time guarantee.
 
-The Stage B speed-profile core and adapter are implemented, but curved-course integration and vehicle-envelope calibration remain open. Keep the explicit stop behavior while Stage C work proceeds. Resume EUFS validation after offline corridor, curvature, and stop-behavior checks; record cone contacts, stop reasons, planner latency, and tracking error. A simulator result does not establish FSDS or real-car compatibility.
+The Stage B speed-profile core and adapter are implemented, but curved-course integration and vehicle-envelope calibration remain open. Stage C also requires a complete closed color-resolved cone map and remains subject to EUFS validation. Record cone contacts, stop reasons, Stage C compute latency, lap outcomes, and tracking error. A simulator result does not establish FSDS or real-car compatibility.

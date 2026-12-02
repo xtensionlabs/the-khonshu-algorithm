@@ -158,3 +158,39 @@ def synthetic_full_circuit() -> tuple[
         reference_centerline.append((x, y))
 
     return tuple(cones), tuple(poses), tuple(reference_centerline)
+
+
+def closed_track_cones(
+    centerline_xy,
+    half_width_m: float,
+    cone_spacing_m: float = 3.0,
+) -> tuple[Cone, ...]:
+    """Place blue (left) and yellow (right) cones around a closed centerline.
+
+    ``centerline_xy`` is a dense closed polyline (first point not repeated).
+    Cones are placed at roughly ``cone_spacing_m`` along the path. This is a
+    deterministic test/benchmark fixture for Stage C.
+    """
+
+    import numpy as np
+
+    points = np.asarray(centerline_xy, dtype=float)
+    closed = np.vstack([points, points[:1]])
+    segment = np.linalg.norm(np.diff(closed, axis=0), axis=1)
+    arc = np.concatenate(([0.0], np.cumsum(segment)))
+    count = max(8, int(round(arc[-1] / cone_spacing_m)))
+    samples = np.linspace(0.0, arc[-1], count, endpoint=False)
+    x = np.interp(samples, arc, closed[:, 0])
+    y = np.interp(samples, arc, closed[:, 1])
+    ahead = np.interp(samples + 0.05, arc, closed[:, 0], period=arc[-1])
+    ahead_y = np.interp(samples + 0.05, arc, closed[:, 1], period=arc[-1])
+    tangent = np.stack([ahead - x, ahead_y - y], axis=1)
+    tangent /= np.linalg.norm(tangent, axis=1, keepdims=True)
+    normal = np.stack([-tangent[:, 1], tangent[:, 0]], axis=1)
+    cones: list[Cone] = []
+    for index in range(count):
+        left = np.array([x[index], y[index]]) + half_width_m * normal[index]
+        right = np.array([x[index], y[index]]) - half_width_m * normal[index]
+        cones.append(Cone(float(left[0]), float(left[1]), ConeColor.BLUE))
+        cones.append(Cone(float(right[0]), float(right[1]), ConeColor.YELLOW))
+    return tuple(cones)

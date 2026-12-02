@@ -4,8 +4,6 @@ This index keeps the team's source material in one place. Open a title to visit 
 
 ## System and engineering workflow
 
-The winning-team paper is also saved locally: [open the PDF](The%20Software%20Stack%20that%20Won%20Formula%20Student%20Driverless.pdf).
-
 - [The Software Stack That Won the Formula Student Driverless Competition](https://arxiv.org/abs/2210.10933) — GraphSLAM, Delaunay lane-boundary detection, spline trajectories, and a G-G-aware minimum-curvature racing line.
 - [Python `src/` layout](https://packaging.python.org/en/latest/discussions/src-layout-vs-flat-layout/) — package layout used for the Khonshu core.
 - [pytest parametrized tests](https://docs.pytest.org/en/stable/how-to/parametrize.html) — repeatable scenarios for geometry, sensor loss, and planner failures.
@@ -25,7 +23,20 @@ The winning-team paper is also saved locally: [open the PDF](The%20Software%20St
 
 - [SciPy `CubicSpline`](https://docs.scipy.org/doc/scipy/reference/generated/scipy.interpolate.CubicSpline.html) — C2 spline interpolation and derivative API.
 - [TUMFTM global race-trajectory optimization](https://github.com/TUMFTM/global_racetrajectory_optimization) — minimum-curvature/minimum-time formulations, G-G diagrams, and velocity-profile references for later stages.
-- [OSQP Python interface](https://osqp.org/docs/interfaces/python.html) — sparse quadratic-programming API for a future constrained racing-line optimizer.
+- [OSQP Python interface](https://osqp.org/docs/interfaces/python.html) — sparse quadratic-programming API; Stage C provides an OSQP adapter (ADMM; Stellato et al., "OSQP: an operator splitting solver for quadratic programs", Mathematical Programming Computation, 2020). It did not converge reliably on the ill-conditioned minimum-curvature QP at tight tolerances, so it is not the default.
+- [Clarabel](https://clarabel.org/) — interior-point conic solver (Goulart & Chen, "Clarabel: An interior-point solver for conic programs with quadratic objectives", 2024). Stage C's default QP solver.
+
+## Stage C: minimum-curvature racing line (primary sources)
+
+- A. Heilmeier, A. Wischnewski, L. Hermansdorfer, J. Betz, M. Lienkamp, B. Lohmann, "Minimum curvature trajectory planning and control for an autonomous race car", *Vehicle System Dynamics* 58(10), 1497–1527, 2020, DOI 10.1080/00423114.2019.1631455 ([TUM record](https://portal.fis.tum.de/en/publications/minimum-curvature-trajectory-planning-and-control-for-an-autonomo/)). Original method: lateral offsets along reference normals, spline-based curvature, QP, iterative re-linearization, and the forward/backward speed profile. Stage C's offset parameterization, periodic-spline curvature and bound tightening follow this method; our SQP step control (exact Jacobian, Levenberg-Marquardt damping, nonlinear merit check) and dense footprint verification are our own choices and are not attributed to it.
+- [TUMFTM global_racetrajectory_optimization](https://github.com/TUMFTM/global_racetrajectory_optimization) — reference implementation (listed above).
+- The winning-team paper cites Heilmeier et al. and reports adapting the method to unclosed tracks online; that online variant is not implemented in Stage C.
+
+## Stage C: MPPI (primary sources)
+
+- G. Williams, P. Drews, B. Goldfain, J. M. Rehg, E. A. Theodorou, "Aggressive driving with model predictive path integral control", *IEEE ICRA* 2016, pp. 1433–1440 — introduces MPPI.
+- G. Williams, N. Wagener, B. Goldfain, P. Drews, J. M. Rehg, B. Boots, E. A. Theodorou, "Information theoretic MPC for model-based reinforcement learning", *IEEE ICRA* 2017 — non-affine dynamics (venue per the [Georgia Tech MPPI page](https://sites.gatech.edu/acds/mppi)).
+- G. Williams, P. Drews, B. Goldfain, J. M. Rehg, E. A. Theodorou, "Information-theoretic model predictive control: Theory and applications to autonomous driving", *IEEE Transactions on Robotics* 34(6), 1603–1622, 2018 ([arXiv:1707.02342](https://arxiv.org/abs/1707.02342)) — fuller theory and importance-sampling formulation. Our implementation uses the exponentiated-cost update with an ESS-targeted temperature and explicit effort costs instead of the control-cost correction term; see `docs/stage_c.md`.
 
 ## Mapping and path following
 

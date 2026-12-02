@@ -174,19 +174,33 @@ def search_route(
                 )
 
     starts: list[tuple[int, float, float]] = []
+    start_distance_candidates = 0
+    start_heading_candidates = 0
     vehicle_origin = np.zeros(2, dtype=np.float64)
     for index, candidate in enumerate(candidates):
         distance = math.hypot(float(candidate.xy[0]), float(candidate.xy[1]))
         if distance < 0.35 or distance > config.maximum_start_distance_m:
             continue
+        start_distance_candidates += 1
         heading = math.atan2(float(candidate.xy[1]), float(candidate.xy[0]))
         if abs(heading) > config.maximum_initial_heading_error_rad:
             continue
+        start_heading_candidates += 1
         if segment_footprint_clearance(vehicle_origin, candidate.xy, cone_xy, config) < 0.0:
             continue
         starts.append((index, distance, heading))
     if not starts:
-        return SearchResult((), math.inf, edge_count, tuple(graph_edges_local))
+        return SearchResult(
+            (),
+            math.inf,
+            edge_count,
+            tuple(graph_edges_local),
+            0,
+            0,
+            0,
+            start_distance_candidates,
+            start_heading_candidates,
+        )
 
     # Search state retains the previous node so turn costs are globally
     # considered instead of taking a greedy nearest-midpoint hop.
@@ -250,7 +264,17 @@ def search_route(
         >= 2.0
     ]
     if not possible_goals:
-        return SearchResult((), math.inf, edge_count, tuple(graph_edges_local))
+        return SearchResult(
+            (),
+            math.inf,
+            edge_count,
+            tuple(graph_edges_local),
+            len(starts),
+            len(settled),
+            0,
+            start_distance_candidates,
+            start_heading_candidates,
+        )
 
     # Prefer the longest observed horizon while keeping path cost as a tie
     # breaker, avoiding a cheap but very short branch.
@@ -276,4 +300,14 @@ def search_route(
     for previous, current in route_states:
         if not route or route[-1] != current:
             route.append(current)
-    return SearchResult(tuple(route), best_cost[goal], edge_count, tuple(graph_edges_local))
+    return SearchResult(
+        tuple(route),
+        best_cost[goal],
+        edge_count,
+        tuple(graph_edges_local),
+        len(starts),
+        len(settled),
+        len(possible_goals),
+        start_distance_candidates,
+        start_heading_candidates,
+    )

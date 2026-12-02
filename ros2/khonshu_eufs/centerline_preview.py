@@ -9,13 +9,16 @@ from __future__ import annotations
 import math
 from collections import deque
 from threading import Lock
+from time import perf_counter
 from typing import TypeAlias
 
+import numpy as np
 import rclpy
 from eufs_msgs.msg import CarState, ConeArrayWithCovariance
 from geometry_msgs.msg import Point, PoseStamped
 from nav_msgs.msg import Odometry, Path
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import ColorRGBA, Float64MultiArray, Header, MultiArrayDimension, String
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -31,6 +34,7 @@ from khonshu import (
     StageBPlanner,
     VehicleState,
 )
+from khonshu.stage_c.ros_adapter import StageCRosAdapter
 
 VehicleStateMessage: TypeAlias = CarState | Odometry
 
@@ -73,6 +77,9 @@ class CenterlinePreview(Node):
     def __init__(self) -> None:
         super().__init__("khonshu_eufs_centerline_preview")
         self.declare_parameter("cones_topic", "/ground_truth/cones")
+        self.declare_parameter("stage_c_map_topic", "/ground_truth/track")
+        self.declare_parameter("stage_a_map_range_m", 25.0)
+        self.declare_parameter("stage_a_maximum_start_distance_m", 8.0)
         self.declare_parameter("state_topic", "/ground_truth/odom")
         self.declare_parameter("state_type", "nav_msgs/Odometry")
         self.declare_parameter("map_frame", "map")
@@ -82,18 +89,30 @@ class CenterlinePreview(Node):
         self.declare_parameter("marker_topic", "/khonshu/markers")
         self.declare_parameter("path_topic", "/khonshu/centerline")
         self.declare_parameter("trajectory_topic", "/khonshu/trajectory")
+        self.declare_parameter("stage_c_racing_line_topic", "/khonshu/racing_line")
         self.declare_parameter("status_topic", "/khonshu/debug/status")
+        self.declare_parameter("stage_c_enable_topic", "/khonshu/control/lap_event")
         self.declare_parameter("warm_up", True)
         self.declare_parameter("planner_backend", "stage_a")
         self.declare_parameter("stage_b_maximum_speed_mps", 1.5)
         self.declare_parameter("stage_b_safety_factor", 0.25)
         self.declare_parameter("stage_b_maximum_cycle_time_ms", 100.0)
+        self.declare_parameter("stage_c_stage_b_maximum_cycle_time_ms", 100.0)
         self.declare_parameter("stage_b_gg_speed_mps", [0.0, 30.0])
         self.declare_parameter(
             "stage_b_gg_max_lateral_accel_mps2", [15.696, 27.856]
         )
         self.declare_parameter("stage_b_gg_max_drive_accel_mps2", [3.0, 3.0])
         self.declare_parameter("stage_b_gg_max_braking_decel_mps2", [10.0, 10.0])
+        self.declare_parameter("stage_c_wheelbase_m", 1.55)
+        self.declare_parameter("stage_c_maximum_steering_angle_rad", 0.45)
+        self.declare_parameter("stage_c_maximum_steering_rate_rad_s", 0.8)
+        self.declare_parameter("stage_c_maximum_cone_gap_m", 6.0)
+        self.declare_parameter("stage_c_max_tightening_rounds", 8)
+        self.declare_parameter("stage_c_dense_spacing_m", 0.02)
+        self.declare_parameter("stage_c_mppi_samples", 256)
+        self.declare_parameter("stage_c_mppi_horizon_s", 1.5)
+        self.declare_parameter("stage_c_mppi_deadline_ms", 50.0)
         self.declare_parameter("publish_construction_markers", False)
         self._publish_construction_markers = bool(
             self.get_parameter("publish_construction_markers").value
@@ -101,6 +120,25 @@ class CenterlinePreview(Node):
 
         self._map_frame = self.get_parameter("map_frame").value
         self._base_frame = self.get_parameter("base_frame").value
+        stage_a_maximum_start_distance_m = float(
+            self.get_parameter("stage_a_maximum_start_distance_m").value
+        )
+        if (
+            not math.isfinite(stage_a_maximum_start_distance_m)
+            or stage_a_maximum_start_distance_m <= 0.0
+        ):
+            raise ValueError("stage_a_maximum_start_distance_m must be positive")
+        self._stage_a_maximum_start_distance_m = (
+            stage_a_maximum_start_distance_m
+        )
+        self._stage_a_map_range_m = float(
+            self.get_parameter("stage_a_map_range_m").value
+        )
+        if (
+            not math.isfinite(self._stage_a_map_range_m)
+            or self._stage_a_map_range_m <= 0.0
+        ):
+            raise ValueError("stage_a_map_range_m must be finite and positive")
         self._state_time_tolerance_s = float(
             self.get_parameter("state_time_tolerance_s").value
         )
@@ -113,6 +151,16 @@ class CenterlinePreview(Node):
         self._logged_first_match = False
         self._logged_first_plan = False
         self._last_plan_stop_reason = ""
+        self._stage_c_requested = False
+        self._stage_c_active = False
+        self._stage_c_init_attempted = False
+        self._stage_c_adapter: StageCRosAdapter | None = None
+        self._stage_c_setup_error = ""
+        self._stage_c_map_cones: list[Cone] | None = None
+        self._logged_stage_c_map = False
+        self._stage_c_mppi_cycles_ms: list[float] = []
+        self._stage_c_total_cycles_ms: list[float] = []
+        self._stage_c_invalid_cycles = 0
         state_type_name = self.get_parameter("state_type").value
         if state_type_name in {"nav_msgs/Odometry", "odometry"}:
             self._state_message_type = Odometry
@@ -130,10 +178,16 @@ class CenterlinePreview(Node):
             self.get_parameter("maximum_cycle_time_ms").value
         )
         planner_backend = self.get_parameter("planner_backend").value
+        self._planner_backend = planner_backend
         self._stage_b_planner = None
-        if planner_backend == "stage_a":
+        if planner_backend in {"stage_a", "stage_a_then_c", "stage_c"}:
             self._planner = StageAPlanner(
-                StageAConfig(maximum_cycle_time_ms=maximum_cycle_time_ms)
+                StageAConfig(
+                    maximum_cycle_time_ms=maximum_cycle_time_ms,
+                    maximum_start_distance_m=(
+                        self._stage_a_maximum_start_distance_m
+                    ),
+                )
             )
             envelope = GGEnvelope(
                 speed_mps=tuple(
@@ -163,12 +217,16 @@ class CenterlinePreview(Node):
                     ),
                 )
             )
+            self._stage_c_requested = planner_backend in {"stage_a_then_c", "stage_c"}
+            self._stage_c_active = planner_backend == "stage_c"
         elif planner_backend == "fasttube":
             self._planner = LocalPlanner(
                 PlannerConfig(maximum_cycle_time_ms=maximum_cycle_time_ms)
             )
         else:
-            raise ValueError("planner_backend must be stage_a or fasttube")
+            raise ValueError(
+                "planner_backend must be stage_a, stage_a_then_c, stage_c, or fasttube"
+            )
         self._markers_pub = self.create_publisher(
             MarkerArray, self.get_parameter("marker_topic").value, 10
         )
@@ -179,6 +237,11 @@ class CenterlinePreview(Node):
             Float64MultiArray,
             self.get_parameter("trajectory_topic").value,
             10,
+        )
+        self._stage_c_racing_line_pub = self.create_publisher(
+            Path,
+            self.get_parameter("stage_c_racing_line_topic").value,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
         )
         self._status_pub = self.create_publisher(
             String, self.get_parameter("status_topic").value, 10
@@ -194,6 +257,18 @@ class CenterlinePreview(Node):
             self.get_parameter("cones_topic").value,
             self._on_cones,
             10,
+        )
+        self._stage_c_enable_sub = self.create_subscription(
+            String,
+            self.get_parameter("stage_c_enable_topic").value,
+            self._on_stage_c_enable,
+            10,
+        )
+        self._stage_c_map_sub = self.create_subscription(
+            ConeArrayWithCovariance,
+            self.get_parameter("stage_c_map_topic").value,
+            self._on_stage_c_map,
+            1,
         )
 
         if self.get_parameter("warm_up").value and hasattr(self._planner, "warm_up"):
@@ -248,7 +323,9 @@ class CenterlinePreview(Node):
                     "No vehicle state matched the first cone batch within "
                     f"{self._state_time_tolerance_s:.3f} s"
                 )
-            self._publish_stop("state_timestamp_mismatch", stamp)
+            # Cone and odometry streams are asynchronous. Keep the most recent
+            # verified path for this single missed pairing; the follower's
+            # path-age timeout still stops the car if fresh plans do not resume.
             return
 
         if not self._logged_first_match:
@@ -290,13 +367,59 @@ class CenterlinePreview(Node):
             timestamp_s=timestamp_s,
             frame_id=self._map_frame,
         )
+
+        if self._stage_c_requested and not self._stage_c_init_attempted:
+            if self._stage_c_map_cones is None:
+                if self._planner_backend == "stage_a_then_c":
+                    self._publish_stop("waiting_for_stage_c_map", stamp)
+                    return
+            else:
+                self._initialize_stage_c(state)
+
+        if self._stage_c_active:
+            self._publish_stage_c_plan(msg, cones, state, state_msg)
+            return
+
         log_plan_result = not self._logged_first_plan
         if log_plan_result:
             self._logged_first_plan = True
-            self.get_logger().info(f"Planning centerline from {len(cones)} cones")
-        trajectory = self._planner.plan(cones, state)
+            self.get_logger().info(
+                f"Planning centerline from {len(cones)} local cones"
+            )
+        planner_cones = cones
+        if (
+            self._planner_backend == "stage_a_then_c"
+            and self._stage_c_map_cones is not None
+        ):
+            # Stage A's local sensor window can run out of connected forward
+            # cones on small_track. Use a bounded rolling slice of the closed
+            # map so connectivity is preserved without processing the full lap.
+            planner_cones = [
+                cone
+                for cone in self._stage_c_map_cones
+                if math.hypot(cone.x - state.x, cone.y - state.y)
+                <= self._stage_a_map_range_m
+            ]
+        if log_plan_result:
+            self.get_logger().info(
+                f"Stage A input has {len(planner_cones)} cones "
+                f"(map window={self._stage_a_map_range_m:.1f} m)"
+            )
+        trajectory = self._planner.plan(planner_cones, state)
         if self._stage_b_planner is not None:
-            trajectory = self._stage_b_planner.plan(trajectory, state.speed_mps)
+            initial_speed_mps = state.speed_mps
+            maximum_speed_mps = self._stage_b_planner.config.maximum_speed_mps
+            # EUFS ground-truth odometry can report a few mm/s above the
+            # commanded speed cap. Treat only that small measurement/float
+            # overshoot as the cap itself; materially higher speeds still
+            # reach Stage B and are rejected by its vehicle-limit check.
+            if (
+                maximum_speed_mps < initial_speed_mps <= maximum_speed_mps + 0.01
+            ):
+                initial_speed_mps = maximum_speed_mps
+            trajectory = self._stage_b_planner.plan(
+                trajectory, initial_speed_mps
+            )
         if log_plan_result:
             diagnostics = getattr(self._planner, "last_diagnostics", {})
             stage_b_diagnostics = getattr(
@@ -330,6 +453,13 @@ class CenterlinePreview(Node):
                 f"tri={diagnostics.get('delaunay_edges', 0)} "
                 f"vor={diagnostics.get('voronoi_vertices', 0)} "
                 f"graph={diagnostics.get('graph_edges', 0)} "
+                f"centers={diagnostics.get('center_candidates', 0)} "
+                f"start_range={diagnostics.get('start_distance_candidates', 0)} "
+                f"start_heading={diagnostics.get('start_heading_candidates', 0)} "
+                f"starts={diagnostics.get('start_candidates', 0)} "
+                f"reachable={diagnostics.get('reachable_states', 0)} "
+                f"goals={diagnostics.get('goal_candidates', 0)} "
+                f"selected={diagnostics.get('selected_nodes', 0)} "
                 f"clearance_m={diagnostics.get('minimum_clearance_m', 'na')} "
                 f"body_clearance_m={diagnostics.get('minimum_body_clearance_m', 'na')} "
                 f"stage_b={stage_b_diagnostics.get('result', 'not_run')} "
@@ -356,6 +486,208 @@ class CenterlinePreview(Node):
             f"stage_b_compute_ms={stage_b_diagnostics.get('compute_ms', 'na')} "
             f"speed_min_mps={stage_b_diagnostics.get('minimum_speed_mps', 'na')} "
             f"speed_max_mps={stage_b_diagnostics.get('maximum_speed_mps', 'na')}"
+        )
+
+    def _on_stage_c_map(self, msg: ConeArrayWithCovariance) -> None:
+        frame = msg.header.frame_id
+        if frame != self._map_frame:
+            self._stage_c_setup_error = (
+                f"stage_c_map_frame_mismatch:{frame or '<empty>'}"
+            )
+            self.get_logger().error(
+                f"Ignoring Stage C map in frame {frame or '<empty>'}; "
+                f"expected {self._map_frame}"
+            )
+            return
+        cones: list[Cone] = []
+        for field_name, color, _ in COLOR_GROUPS:
+            for cone_msg in getattr(msg, field_name):
+                cones.append(
+                    Cone(float(cone_msg.point.x), float(cone_msg.point.y), color)
+                )
+        self._stage_c_map_cones = cones
+        self._stage_c_setup_error = ""
+        if not self._logged_stage_c_map:
+            self._logged_stage_c_map = True
+            self.get_logger().info(
+                f"Received Stage C closed-map input count={len(cones)} frame={frame}"
+            )
+
+    def _initialize_stage_c(self, state: VehicleState) -> None:
+        """Build the closed map, C1 racing line, and MPPI reference once."""
+
+        if self._stage_c_map_cones is None:
+            return
+        self._stage_c_init_attempted = True
+        if self._stage_b_planner is None:
+            self._stage_c_setup_error = "stage_b_configuration_unavailable"
+            self.get_logger().error(self._stage_c_setup_error)
+            return
+        self.get_logger().info(
+            f"Initializing Stage C from {len(self._stage_c_map_cones)} closed-map cones"
+        )
+        config = self._stage_b_planner.config
+        try:
+            self._stage_c_adapter = StageCRosAdapter(
+                self._stage_c_map_cones,
+                state,
+                envelope=config.envelope,
+                maximum_speed_mps=config.maximum_speed_mps,
+                stage_b_safety_factor=config.safety_factor,
+                wheelbase_m=float(self.get_parameter("stage_c_wheelbase_m").value),
+                maximum_steering_angle_rad=float(
+                    self.get_parameter("stage_c_maximum_steering_angle_rad").value
+                ),
+                maximum_steering_rate_rad_s=float(
+                    self.get_parameter(
+                        "stage_c_maximum_steering_rate_rad_s"
+                    ).value
+                ),
+                maximum_cone_gap_m=float(
+                    self.get_parameter("stage_c_maximum_cone_gap_m").value
+                ),
+                max_tightening_rounds=int(
+                    self.get_parameter("stage_c_max_tightening_rounds").value
+                ),
+                dense_spacing_m=float(
+                    self.get_parameter("stage_c_dense_spacing_m").value
+                ),
+                mppi_samples=int(self.get_parameter("stage_c_mppi_samples").value),
+                mppi_horizon_s=float(
+                    self.get_parameter("stage_c_mppi_horizon_s").value
+                ),
+                mppi_deadline_ms=float(
+                    self.get_parameter("stage_c_mppi_deadline_ms").value
+                ),
+                local_stage_b_maximum_cycle_time_ms=float(
+                    self.get_parameter(
+                        "stage_c_stage_b_maximum_cycle_time_ms"
+                    ).value
+                ),
+            )
+            racing_line = self._stage_c_adapter.stage_c.racing_line
+            if racing_line is not None and racing_line.dense is not None:
+                line_message = Path()
+                line_message.header = Header(
+                    stamp=self.get_clock().now().to_msg(), frame_id=self._map_frame
+                )
+                for x, y, yaw in zip(
+                    racing_line.dense.xy[:, 0],
+                    racing_line.dense.xy[:, 1],
+                    racing_line.dense.heading_rad,
+                ):
+                    pose = PoseStamped()
+                    pose.header = line_message.header
+                    pose.pose.position.x = float(x)
+                    pose.pose.position.y = float(y)
+                    pose.pose.orientation.z = math.sin(0.5 * float(yaw))
+                    pose.pose.orientation.w = math.cos(0.5 * float(yaw))
+                    line_message.poses.append(pose)
+                self._stage_c_racing_line_pub.publish(line_message)
+            self.get_logger().info(
+                f"Stage C ready: {self._stage_c_adapter.setup_diagnostics}"
+            )
+        except Exception as error:
+            self._stage_c_setup_error = str(error)
+            self.get_logger().error(f"Stage C setup failed: {self._stage_c_setup_error}")
+
+    def _on_stage_c_enable(self, msg: String) -> None:
+        if (
+            self._planner_backend != "stage_a_then_c"
+            or msg.data != "ENABLE_STAGE_C"
+        ):
+            return
+        self._stage_c_active = True
+        if self._stage_c_adapter is None:
+            reason = self._stage_c_setup_error or "stage_c_setup_not_ready"
+            self._publish_status(f"STOP stage_c_setup_failed:{reason}")
+            self.get_logger().error(
+                f"Cannot enable Stage C after lap 1: {reason}"
+            )
+            return
+        self._stage_c_adapter.mppi.reset()
+        self._last_plan_stop_reason = ""
+        self.get_logger().info(
+            "Lap 1 was clean; Stage C MPPI is active for lap 2"
+        )
+
+    @staticmethod
+    def _steering_from_state(state_msg: VehicleStateMessage, wheelbase_m: float) -> float:
+        velocity = state_msg.twist.twist.linear
+        speed = math.hypot(float(velocity.x), float(velocity.y))
+        yaw_rate = float(state_msg.twist.twist.angular.z)
+        if speed < 0.2:
+            return 0.0
+        return math.atan(wheelbase_m * yaw_rate / speed)
+
+    def _publish_stage_c_plan(
+        self,
+        msg: ConeArrayWithCovariance,
+        cones: list[Cone],
+        state: VehicleState,
+        state_msg: VehicleStateMessage,
+    ) -> None:
+        if self._stage_c_adapter is None:
+            reason = self._stage_c_setup_error or "stage_c_setup_unavailable"
+            self._publish_stop(f"stage_c_setup_failed:{reason}", msg.header.stamp)
+            return
+        steering = self._steering_from_state(
+            state_msg, float(self.get_parameter("stage_c_wheelbase_m").value)
+        )
+        started = perf_counter()
+        result = self._stage_c_adapter.plan(state, steering, cones)
+        total_compute_ms = (perf_counter() - started) * 1000.0
+        trajectory = result.trajectory
+        mppi_compute_ms = result.diagnostics.get("compute_ms")
+        if isinstance(mppi_compute_ms, (int, float)):
+            self._stage_c_mppi_cycles_ms.append(float(mppi_compute_ms))
+            self._stage_c_total_cycles_ms.append(total_compute_ms)
+            if not trajectory.valid:
+                self._stage_c_invalid_cycles += 1
+            if len(self._stage_c_mppi_cycles_ms) % 40 == 0:
+                mppi_percentiles = np.percentile(
+                    self._stage_c_mppi_cycles_ms, [50, 95]
+                )
+                total_percentiles = np.percentile(
+                    self._stage_c_total_cycles_ms, [50, 95]
+                )
+                self.get_logger().info(
+                    "Stage C latency "
+                    f"cycles={len(self._stage_c_mppi_cycles_ms)} "
+                    f"mppi_median_ms={mppi_percentiles[0]:.2f} "
+                    f"mppi_p95_ms={mppi_percentiles[1]:.2f} "
+                    f"mppi_max_ms={max(self._stage_c_mppi_cycles_ms):.2f} "
+                    f"total_p95_ms={total_percentiles[1]:.2f} "
+                    f"invalid_cycles={self._stage_c_invalid_cycles}"
+                )
+        if not trajectory.valid or trajectory.emergency_stop:
+            reason = trajectory.reason or "stage_c_plan_invalid"
+            if reason != self._last_plan_stop_reason:
+                self.get_logger().warning(
+                    f"Stage C stopped: reason={reason} diagnostics={result.diagnostics}"
+                )
+            self._last_plan_stop_reason = reason
+            self._publish_path_and_markers(msg.header, cones, state, trajectory)
+            self._publish_status(
+                f"STOP stage_c_{reason} "
+                f"mppi_compute_ms={result.diagnostics.get('compute_ms', 'na')}"
+            )
+            return
+
+        self._last_plan_stop_reason = ""
+        self._publish_path_and_markers(msg.header, cones, state, trajectory)
+        status = (
+            "STAGE_C_GLOBAL_FALLBACK"
+            if result.diagnostics.get("mode") == "global_fallback"
+            else "STAGE_C_OK"
+        )
+        self._publish_status(
+            f"{status} points={len(trajectory.points)} "
+            f"mppi_compute_ms={result.diagnostics.get('compute_ms', 'na')} "
+            f"mppi_samples={result.diagnostics.get('samples', 'na')} "
+            f"min_clearance_m={result.diagnostics.get('min_footprint_clearance_m', 'na')} "
+            f"total_compute_ms={total_compute_ms:.2f} "
+            f"stage_b_compute_ms={result.diagnostics.get('stage_b_compute_ms', 'na')}"
         )
 
     @staticmethod

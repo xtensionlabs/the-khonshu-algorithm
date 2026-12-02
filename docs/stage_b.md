@@ -46,7 +46,7 @@ The core acceptance suite passed six focused tests, and the profile-driven EUFS 
 
 ### Deferred
 
-- Lateral racing-line optimization or centerline offsets. The current Stage A trajectory does not expose left/right corridor bounds to Stage B, so moving the line cannot be safety-checked.
+- Lateral racing-line optimization or centerline offsets. Stage B does not move the line; Stage C (global racing line on a closed corridor, see [Stage C](stage_c.md)) owns this and hands zero-speed geometry back to Stage B for a fresh profile.
 - A second smoothing pass. Stage A already outputs a C2 cubic-spline path. An unconstrained second fit could leave the checked corridor.
 - Full minimum-time, aerodynamic, powertrain, thermal, tire-load-transfer, and friction-map optimization. These require vehicle data and more model validation than v0.2 has.
 - A generated ROS interface package. The current adapter uses one stamped, two-dimensional `Float64MultiArray` for atomic x/y/speed delivery alongside the visualization-only `nav_msgs/Path`.

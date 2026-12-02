@@ -29,7 +29,7 @@ class StageAConfig:
     maximum_voronoi_support_distance_m: float = 4.0
     maximum_heading_change_rad: float = 1.3
     maximum_initial_heading_error_rad: float = 1.85
-    turn_cost_weight: float = 1.25
+    turn_cost_weight: float = 2.0
     center_deviation_cost_weight: float = 2.5
     spline_sample_spacing_m: float = 0.25
 

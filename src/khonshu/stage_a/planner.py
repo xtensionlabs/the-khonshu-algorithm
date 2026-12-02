@@ -12,7 +12,7 @@ from ..types import Cone, Trajectory, TrajectoryPoint, VehicleState
 from .config import StageAConfig
 from .search import search_route
 from .safety import path_footprint_clearance, within_cross_sections
-from .smoothing import smooth_route
+from .smoothing import smooth_route, smooth_route_control_points
 from .topology import build_topology, empty_debug_geometry
 
 
@@ -75,6 +75,11 @@ class StageAPlanner:
         )
         diagnostics["graph_edges"] = search.edge_count
         diagnostics["selected_nodes"] = len(search.route)
+        diagnostics["start_candidates"] = search.start_candidates
+        diagnostics["reachable_states"] = search.reachable_states
+        diagnostics["goal_candidates"] = search.goal_candidates
+        diagnostics["start_distance_candidates"] = search.start_distance_candidates
+        diagnostics["start_heading_candidates"] = search.start_heading_candidates
         diagnostics["route_cost"] = round(search.route_cost, 4)
         self.last_debug_geometry["candidate_graph_edges_local"] = list(
             search.graph_edges_local
@@ -99,7 +104,11 @@ class StageAPlanner:
         if float(np.linalg.norm(route_points[0])) > self.config.maximum_start_distance_m:
             return stop("path_too_far_from_vehicle")
 
-        sampled_s, sampled_xy, curvature = smooth_route(route_points, self.config)
+        smoothed_route = smooth_route_control_points(route_points)
+        diagnostics["route_smoothing_max_displacement_m"] = round(
+            float(np.linalg.norm(smoothed_route - route_points, axis=1).max()), 4
+        )
+        sampled_s, sampled_xy, curvature = smooth_route(smoothed_route, self.config)
         if (
             len(sampled_xy) < 2
             or not np.isfinite(sampled_xy).all()

@@ -124,6 +124,9 @@ class FsdsStageAFollower(Node):
         self._cone_doo_count: int | None = None
         self._state: tuple[float, float, float, float, float] | None = None
         self._state_wall_time = 0.0
+        self._filtered_speed_mps: float | None = None
+        self._speed_filter_wall_time = 0.0
+        self._launch_assist_complete = False
         self._world_path: np.ndarray | None = None
         self._path_wall_time = 0.0
         self._planning_lock = Lock()
@@ -192,6 +195,7 @@ class FsdsStageAFollower(Node):
                     "y_m",
                     "yaw_rad",
                     "speed_mps",
+                    "control_speed_mps",
                     "lap_distance_m",
                     "path_error_m",
                     "steering_normalized",
@@ -248,9 +252,22 @@ class FsdsStageAFollower(Node):
             speed,
             _stamp_seconds(message.header.stamp),
         )
+        wall_time = time.monotonic()
         with self._lock:
             self._state = state
-            self._state_wall_time = time.monotonic()
+            filter_dt = wall_time - self._speed_filter_wall_time
+            if self._filtered_speed_mps is None or filter_dt > self._state_timeout:
+                self._filtered_speed_mps = speed
+            else:
+                # Smooth asynchronous odometry updates before they reach the
+                # pedal controller. A 0.25 s time constant filters sample
+                # jitter without adding a long delay to speed corrections.
+                alpha = 1.0 - math.exp(-filter_dt / 0.25)
+                self._filtered_speed_mps += alpha * (
+                    speed - self._filtered_speed_mps
+                )
+            self._speed_filter_wall_time = wall_time
+            self._state_wall_time = wall_time
             if self._lap_start is None:
                 self._lap_start = (state[0], state[1], state[2])
                 self._lap_started_wall_time = time.monotonic()
@@ -344,6 +361,7 @@ class FsdsStageAFollower(Node):
         now = time.monotonic()
         with self._lock:
             state = self._state
+            control_speed = self._filtered_speed_mps
             state_age = now - self._state_wall_time
             world_path = None if self._world_path is None else self._world_path.copy()
             path_age = now - self._path_wall_time
@@ -367,6 +385,8 @@ class FsdsStageAFollower(Node):
             return
 
         x, y, yaw, speed, _ = state
+        if control_speed is None:
+            control_speed = speed
         dx, dy = world_path[:, 0] - x, world_path[:, 1] - y
         cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
         local_x = cos_yaw * dx + sin_yaw * dy
@@ -374,7 +394,7 @@ class FsdsStageAFollower(Node):
         distances = np.hypot(local_x, local_y)
         nearest = int(np.argmin(distances))
         lookahead_m = max(
-            self._lookahead, max(0.0, speed) * self._lookahead_time_s
+            self._lookahead, max(0.0, control_speed) * self._lookahead_time_s
         )
         target_index = nearest
         accumulated = 0.0
@@ -408,23 +428,44 @@ class FsdsStageAFollower(Node):
         steering = self._steering_sign * steering_angle / self._maximum_steering
 
         target_speed = self._target_speed
-        speed_error = target_speed - speed
-        throttle = max(0.0, min(0.25, 0.2 * speed_error))
-        brake = max(0.0, min(1.0, 0.8 * (-speed_error - 0.1)))
-        if brake > 0.0:
+        speed_error = target_speed - control_speed
+        speed_deadband = 0.35
+        if speed >= 0.6:
+            self._launch_assist_complete = True
+        if not self._launch_assist_complete:
+            # FSDS needs a brief breakaway push from rest; keep it limited to
+            # the launch so the normal speed loop can avoid the initial surge.
+            throttle = 0.25
+            brake = 0.0
+        elif speed_error > speed_deadband:
+            throttle = min(0.10, 0.35 * (speed_error - speed_deadband))
+            brake = 0.0
+        elif speed_error < -speed_deadband:
             throttle = 0.0
+            brake = min(0.25, 0.25 * (-speed_error - speed_deadband))
+        else:
+            throttle = 0.0
+            brake = 0.0
         self._publish_command(throttle, steering, brake)
         path_error = float(distances[nearest])
         self._record_pose(
-            state, lap_distance, path_error, steering, throttle, brake, "tracking"
+            state,
+            lap_distance,
+            path_error,
+            steering,
+            throttle,
+            brake,
+            "tracking",
+            control_speed,
         )
 
         if now - self._last_report_wall_time >= 2.0:
             self.get_logger().info(
                 f"TRACKING lap_distance={lap_distance:.1f}m "
-                f"speed={speed:.2f}m/s target={target_speed:.2f}m/s "
+                f"speed={speed:.2f}m/s filtered={control_speed:.2f}m/s "
+                f"target={target_speed:.2f}m/s "
                 f"path_error={path_error:.2f}m lookahead={lookahead_m:.2f}m "
-            f"steering={steering:.3f} "
+                f"steering={steering:.3f} "
                 f"planner_age={path_age:.2f}s"
             )
             self._last_report_wall_time = now
@@ -459,6 +500,7 @@ class FsdsStageAFollower(Node):
         throttle: float,
         brake: float,
         status: str,
+        control_speed: float | None = None,
     ) -> None:
         if self._poses_writer is None or state is None:
             return
@@ -466,6 +508,7 @@ class FsdsStageAFollower(Node):
             (
                 f"{time.monotonic() - self._lap_started_wall_time:.3f}",
                 *(f"{value:.5f}" for value in state[:4]),
+                f"{(state[3] if control_speed is None else control_speed):.5f}",
                 f"{lap_distance:.3f}",
                 f"{path_error:.4f}" if math.isfinite(path_error) else "",
                 f"{steering:.5f}",

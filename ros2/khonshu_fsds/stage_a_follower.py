@@ -66,7 +66,7 @@ class FsdsStageAFollower(Node):
         self.declare_parameter("path_timeout_s", 1.0)
         self.declare_parameter("state_timeout_s", 0.5)
         self.declare_parameter("lap_minimum_distance_m", 50.0)
-        self.declare_parameter("lap_start_radius_m", 2.0)
+        self.declare_parameter("lap_start_radius_m", 5.0)
         self.declare_parameter("lap_timeout_s", 600.0)
         self.declare_parameter("run_output_dir", "")
 

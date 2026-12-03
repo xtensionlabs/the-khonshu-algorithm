@@ -54,7 +54,7 @@ class FsdsStageAFollower(Node):
         self.declare_parameter("command_topic", "/fsds/control_command")
         self.declare_parameter("map_range_m", 25.0)
         self.declare_parameter("target_speed_mps", 2.0)
-        self.declare_parameter("planning_frequency_hz", 5.0)
+        self.declare_parameter("planning_frequency_hz", 10.0)
         self.declare_parameter("control_frequency_hz", 20.0)
         self.declare_parameter("planning_budget_ms", 500.0)
         self.declare_parameter("lookahead_m", 1.0)

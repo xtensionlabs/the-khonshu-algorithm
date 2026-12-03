@@ -83,7 +83,17 @@ trap 'exit 143' TERM
 if [[ "${RESTART_SIMULATOR}" == "1" ]]; then
   echo "Restarting FSDS to restore the track and cone state..."
   powershell.exe -NoProfile -NonInteractive -Command \
-    'Get-Process -Name Blocks -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null; $_.WaitForExit(10000) | Out-Null }; Get-Process -Name FSDS -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null; $_.WaitForExit(5000) | Out-Null }; Get-Process -Name Blocks,FSDS -ErrorAction SilentlyContinue | Stop-Process -Force'
+    'Get-Process -Name Blocks -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null; $_.WaitForExit(10000) | Out-Null }; Get-Process -Name FSDS -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null; $_.WaitForExit(5000) | Out-Null }; Get-Process -Name Blocks,FSDS -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }; exit 0' || true
+  for _ in {1..20}; do
+    if ! rpc_ready; then
+      break
+    fi
+    sleep 1
+  done
+  if rpc_ready; then
+    echo "The existing FSDS process did not stop; the track state was not reset." >&2
+    exit 1
+  fi
   sleep 2
 fi
 

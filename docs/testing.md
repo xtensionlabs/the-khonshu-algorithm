@@ -80,6 +80,8 @@ This uses FSDS ground truth to isolate planner and coordinate-frame portability.
 
 The first recorded FSDS run (`fsds_run_outputs/track_A_stage_a_20261203T180417Z`) completed the lap detector's 379.24 m circuit in 233.40 s with 196 ground-truth cones, 1,070 planner cycles, and no invalid plans. Mean and maximum planning times were 41.711 ms and 95.534 ms against the 500 ms budget. The driver observed consistent centerline following for the full lap with no visible cone contacts. Speed regulation was the observed issue: measured speed peaked at 7.76 m/s against the 2.0 m/s target. The logged path-error field has a 3.37 m median (6.22 m at the 90th percentile), which does not match the driver's visual assessment and needs metric/frame reconciliation before it is used to judge line quality. Stale-odometry/path warnings also occurred and recovered. This confirms a full-lap FSDS integration path, but not competitive-speed handling or an instrumented collision check.
 
+A fresh-world Stage A run at the new 5.0 m/s target completed 377.41 m in 98.85 s with 196 cones present, 991 planning cycles, and 28 rejected plans. Mean/max planning times were 24.872/66.071 ms. Speed averaged 5.52 m/s and peaked at 7.69 m/s; the speed controller needs tighter tracking. This run did not record FSDS's cone down/out counter, so it is not a collision-verified result. The adapter now records `/fsds/testing_only/extra_info` in `metrics.csv` for future attempts.
+
 ## Recorded v0.2 results and open gates
 
 - The conservative EUFS rectangle run completed a clean lap, which the driver observed as a perfect lap. Configuration: 1.5 m/s cap, 0.25 G-G safety factor, 1.0 m steering lookahead, and 0.6 m speed preview. An earlier 3 m/s trial caused cone strikes and steering saturation.

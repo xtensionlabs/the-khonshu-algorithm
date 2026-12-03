@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 import rclpy
-from fs_msgs.msg import ControlCommand, Track
+from fs_msgs.msg import ControlCommand, ExtraInfo, Track
 from nav_msgs.msg import Odometry
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.impl.implementation_singleton import rclpy_implementation
@@ -51,6 +51,7 @@ class FsdsStageAFollower(Node):
         super().__init__("khonshu_fsds_stage_a")
         self.declare_parameter("track_topic", "/fsds/testing_only/track")
         self.declare_parameter("odom_topic", "/fsds/testing_only/odom")
+        self.declare_parameter("extra_info_topic", "/fsds/testing_only/extra_info")
         self.declare_parameter("command_topic", "/fsds/control_command")
         self.declare_parameter("map_range_m", 25.0)
         self.declare_parameter("target_speed_mps", 2.0)
@@ -120,6 +121,7 @@ class FsdsStageAFollower(Node):
         )
         self._lock = Lock()
         self._track: tuple[Cone, ...] = ()
+        self._cone_doo_count: int | None = None
         self._state: tuple[float, float, float, float, float] | None = None
         self._state_wall_time = 0.0
         self._world_path: np.ndarray | None = None
@@ -149,6 +151,12 @@ class FsdsStageAFollower(Node):
             str(self.get_parameter("track_topic").value),
             self._on_track,
             track_qos,
+        )
+        self.create_subscription(
+            ExtraInfo,
+            str(self.get_parameter("extra_info_topic").value),
+            self._on_extra_info,
+            10,
         )
         self.create_subscription(
             Odometry,
@@ -222,6 +230,10 @@ class FsdsStageAFollower(Node):
             self.get_logger().info(f"Received FSDS ground-truth track: {len(cones)} cones")
         else:
             self._log_reason("empty_ground_truth_track")
+
+    def _on_extra_info(self, message: ExtraInfo) -> None:
+        with self._lock:
+            self._cone_doo_count = int(message.doo_counter)
 
     def _on_odometry(self, message: Odometry) -> None:
         pose = message.pose.pose
@@ -397,8 +409,8 @@ class FsdsStageAFollower(Node):
 
         target_speed = self._target_speed
         speed_error = target_speed - speed
-        throttle = max(0.0, min(0.4, 0.35 * speed_error))
-        brake = max(0.0, min(1.0, 0.5 * (-speed_error - 0.2)))
+        throttle = max(0.0, min(0.25, 0.2 * speed_error))
+        brake = max(0.0, min(1.0, 0.8 * (-speed_error - 0.1)))
         if brake > 0.0:
             throttle = 0.0
         self._publish_command(throttle, steering, brake)
@@ -486,6 +498,8 @@ class FsdsStageAFollower(Node):
             self._metrics_written = True
             return
         elapsed = time.monotonic() - self._lap_started_wall_time
+        with self._lock:
+            cone_doo_count = self._cone_doo_count
         average_ms = (
             sum(self._plan_times_ms) / len(self._plan_times_ms)
             if self._plan_times_ms
@@ -506,6 +520,7 @@ class FsdsStageAFollower(Node):
                     "elapsed_s",
                     "lap_distance_m",
                     "cone_count",
+                    "cone_doo_counter",
                     "plans",
                     "plan_failures",
                     "mean_plan_ms",
@@ -519,6 +534,7 @@ class FsdsStageAFollower(Node):
                     f"{elapsed:.2f}",
                     f"{self._lap_distance:.2f}",
                     len(self._track),
+                    "" if cone_doo_count is None else cone_doo_count,
                     self._plan_count,
                     self._plan_failures,
                     f"{average_ms:.3f}" if math.isfinite(average_ms) else "",

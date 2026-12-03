@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+set -Ee -o pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+WINDOWS_FSDS_EXE="${KHONSHU_FSDS_WINDOWS_EXE:-D:\\FSDS\\FSDS.exe}"
+WSL_FSDS_EXE="${KHONSHU_FSDS_WSL_EXE:-/mnt/d/FSDS/FSDS.exe}"
+FSDS_SETTINGS="${KHONSHU_FSDS_SETTINGS:-/mnt/d/FSDS/settings.json}"
+FSDS_HOST="${KHONSHU_FSDS_HOST:-localhost}"
+ROS_ENV_SCRIPT="${KHONSHU_ROS_ENV_SCRIPT:-${HOME}/fsds_ws/scripts/ros_env.sh}"
+PYTHON_ENV="${KHONSHU_PYTHON_ENV:-${HOME}/.venvs/khonshu}"
+RMW_IMPLEMENTATION="${KHONSHU_RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
+CYCLONEDDS_CONFIG="${KHONSHU_CYCLONEDDS_CONFIG:-${SCRIPT_DIR}/cyclonedds_loopback.xml}"
+FSDS_TRACK="${KHONSHU_FSDS_TRACK:-A}"
+FSDS_MAP="${KHONSHU_FSDS_MAP:-/Game/TrainingMap?listen}"
+TARGET_SPEED_MPS="${KHONSHU_FSDS_TARGET_SPEED_MPS:-2.0}"
+ROS_DOMAIN_ID="${KHONSHU_FSDS_ROS_DOMAIN_ID:-42}"
+KEEP_SIMULATOR="${KHONSHU_FSDS_KEEP_SIMULATOR:-1}"
+LAP_TIMEOUT_S="${KHONSHU_FSDS_LAP_TIMEOUT_S:-600}"
+LAP_TIMEOUT_PARAMETER="${LAP_TIMEOUT_S}"
+if [[ "${LAP_TIMEOUT_PARAMETER}" != *.* ]]; then
+  LAP_TIMEOUT_PARAMETER="${LAP_TIMEOUT_PARAMETER}.0"
+fi
+BRIDGE_READY_TIMEOUT_S="${KHONSHU_FSDS_BRIDGE_READY_TIMEOUT_S:-360}"
+RUN_OUTPUT_ROOT="${KHONSHU_FSDS_OUTPUT_DIR:-${REPO_ROOT}/fsds_run_outputs}"
+RUN_ID="${KHONSHU_FSDS_RUN_ID:-track_${FSDS_TRACK}_stage_a_$(date -u +%Y%m%dT%H%M%SZ)}"
+RUN_OUTPUT_DIR="${RUN_OUTPUT_ROOT}/${RUN_ID}"
+BRIDGE_PID=""
+FOLLOWER_PID=""
+LAP_COMPLETED=0
+
+mkdir -p "${RUN_OUTPUT_DIR}"
+
+for required_path in "${WSL_FSDS_EXE}" "${FSDS_SETTINGS}" "${ROS_ENV_SCRIPT}" "${PYTHON_ENV}/bin/activate"; do
+  if [[ ! -e "${required_path}" ]]; then
+    echo "Required FSDS setup path does not exist: ${required_path}" >&2
+    exit 1
+  fi
+done
+
+rpc_ready() {
+  timeout 1 bash -c "</dev/tcp/${FSDS_HOST}/41451" >/dev/null 2>&1
+}
+
+cleanup() {
+  local exit_code=$?
+  trap - EXIT INT TERM
+
+  if [[ -n "${FOLLOWER_PID}" ]] && kill -0 "${FOLLOWER_PID}" 2>/dev/null; then
+    kill -INT "${FOLLOWER_PID}" 2>/dev/null || true
+    for _ in {1..40}; do
+      kill -0 "${FOLLOWER_PID}" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -TERM "${FOLLOWER_PID}" 2>/dev/null || true
+    wait "${FOLLOWER_PID}" 2>/dev/null || true
+  fi
+
+  for pid in "${BRIDGE_PID}"; do
+    if [[ -n "${pid}" ]]; then
+      kill -INT -- "-${pid}" 2>/dev/null || kill -INT "${pid}" 2>/dev/null || true
+    fi
+  done
+  sleep 1
+  for pid in "${BRIDGE_PID}"; do
+    if [[ -n "${pid}" ]]; then
+      kill -TERM -- "-${pid}" 2>/dev/null || true
+      wait "${pid}" 2>/dev/null || true
+    fi
+  done
+  if [[ "${KEEP_SIMULATOR}" == "1" ]]; then
+    echo "The Windows FSDS window remains open; ROS run processes have been stopped."
+  fi
+
+  echo "Run data: ${RUN_OUTPUT_DIR}"
+  exit "${exit_code}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+export ROS_DOMAIN_ID
+export OPENBLAS_NUM_THREADS=1
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
+source "${ROS_ENV_SCRIPT}"
+source "${PYTHON_ENV}/bin/activate"
+export ROS_DOMAIN_ID RMW_IMPLEMENTATION
+if [[ "${RMW_IMPLEMENTATION}" == "rmw_cyclonedds_cpp" ]]; then
+  if [[ ! -f "${CYCLONEDDS_CONFIG}" ]]; then
+    echo "Cyclone DDS configuration does not exist: ${CYCLONEDDS_CONFIG}" >&2
+    exit 1
+  fi
+  export CYCLONEDDS_URI="${CYCLONEDDS_CONFIG}"
+fi
+
+if ! rpc_ready; then
+  echo "Starting visible Windows FSDS..."
+  powershell.exe -NoProfile -NonInteractive -Command \
+    "Start-Process -FilePath '${WINDOWS_FSDS_EXE}' -WorkingDirectory 'D:\\FSDS' -ArgumentList '${FSDS_MAP} -settings D:\\FSDS\\settings.json -windowed -ResX=1440 -ResY=900'" \
+    >"${RUN_OUTPUT_DIR}/fsds_launch.log" 2>&1
+  for _ in {1..120}; do
+    if rpc_ready; then
+      break
+    fi
+    sleep 1
+  done
+fi
+if ! rpc_ready; then
+  echo "FSDS RPC did not become ready on localhost:41451." >&2
+  exit 1
+fi
+
+BRIDGE_READY=0
+topics="$(timeout 5s ros2 topic list --no-daemon 2>/dev/null || true)"
+if printf '%s\n' "${topics}" | rg -qx '/fsds/testing_only/odom' \
+  && printf '%s\n' "${topics}" | rg -qx '/fsds/testing_only/track'; then
+  BRIDGE_READY=1
+  echo "Reusing the connected FSDS ROS bridge in domain ${ROS_DOMAIN_ID}."
+else
+  echo "Starting FSDS ROS 2 bridge in domain ${ROS_DOMAIN_ID}..."
+  setsid ros2 launch fsds_ros2_bridge fsds_ros2_bridge.launch.py \
+    host:="${FSDS_HOST}" competition_mode:=false \
+    track_name:="${FSDS_TRACK}" mission_name:=trackdrive \
+    UDP_control:=false >"${RUN_OUTPUT_DIR}/bridge.log" 2>&1 &
+  BRIDGE_PID=$!
+
+  ready_deadline=$((SECONDS + BRIDGE_READY_TIMEOUT_S))
+  while (( SECONDS < ready_deadline )); do
+    topics="$(timeout 5s ros2 topic list --no-daemon 2>/dev/null || true)"
+    if printf '%s\n' "${topics}" | rg -qx '/fsds/testing_only/odom' \
+      && printf '%s\n' "${topics}" | rg -qx '/fsds/testing_only/track'; then
+      BRIDGE_READY=1
+      break
+    fi
+    if ! kill -0 "${BRIDGE_PID}" 2>/dev/null; then
+      echo "FSDS ROS bridge exited during startup. See ${RUN_OUTPUT_DIR}/bridge.log" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+fi
+if [[ "${BRIDGE_READY}" != "1" ]]; then
+  echo "FSDS ground-truth topics did not become available within ${BRIDGE_READY_TIMEOUT_S} seconds." >&2
+  exit 1
+fi
+
+echo "Starting Stage A follower at ${TARGET_SPEED_MPS} m/s on FSDS track ${FSDS_TRACK}..."
+setsid python3 "${SCRIPT_DIR}/stage_a_follower.py" --ros-args \
+  -p "target_speed_mps:=${TARGET_SPEED_MPS}" \
+  -p "lap_timeout_s:=${LAP_TIMEOUT_PARAMETER}" \
+  -p "run_output_dir:=${RUN_OUTPUT_DIR}" \
+  >"${RUN_OUTPUT_DIR}/planner.log" 2>&1 &
+FOLLOWER_PID=$!
+
+elapsed=0
+while (( elapsed <= LAP_TIMEOUT_S + 30 )); do
+  if [[ -f "${RUN_OUTPUT_DIR}/metrics.csv" ]]; then
+    outcome="$(tail -n 1 "${RUN_OUTPUT_DIR}/metrics.csv" | cut -d, -f1)"
+    if [[ "${outcome}" == "lap_completed" ]]; then
+      LAP_COMPLETED=1
+      echo "Stage A completed an FSDS lap."
+      exit 0
+    fi
+  fi
+  if ! kill -0 "${FOLLOWER_PID}" 2>/dev/null; then
+    echo "Stage A follower exited before lap completion. See ${RUN_OUTPUT_DIR}/planner.log" >&2
+    exit 1
+  fi
+  sleep 2
+  elapsed=$((elapsed + 2))
+done
+
+echo "Stage A did not complete a lap within ${LAP_TIMEOUT_S} seconds. Stopping the follower safely." >&2
+exit 1

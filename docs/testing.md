@@ -52,7 +52,7 @@ From the repository root in WSL, launch the visible simulator run with:
 bash ros2/khonshu_eufs/run_eufs_stage_a_lap.sh
 ```
 
-The helper starts EUFS in velocity-command mode, RViz, the selected planner, and a profile-driven pure-pursuit follower. In the default two-lap mode, the follower requests Stage C at the lap-one seam only when the lap was clean, then waits for a valid Stage C trajectory before moving again. The conservative profile cap is 1.5 m/s with a 0.25 G-G safety factor. The follower uses a 1.5 m base steering lookahead, scaled with measured speed, and samples target speed 0.6 m along the path. It stops on an empty or stale trajectory, stale odometry, invalid input, planner deadline, sampled cone contact, or infeasible plan. A stop reason is a safety decision to inspect, not a successful lap. The MPPI deadline is 50 ms by default; the selected settings do not establish 20 Hz timing.
+The helper starts EUFS in velocity-command mode, RViz, the selected planner, and a profile-driven pure-pursuit follower. In the default two-lap mode, the follower requests Stage C at the lap-one seam only when the lap was clean, then waits for a valid Stage C trajectory before moving again. The conservative profile cap is 1.5 m/s with a 0.25 G-G safety factor. The follower uses a 1.0 m base steering lookahead, extended with measured speed, and samples target speed 0.6 m along the path. It stops on an empty or stale trajectory, stale odometry, invalid input, planner deadline, sampled cone contact, or infeasible plan. A stop reason is a safety decision to inspect, not a successful lap. The MPPI deadline is 50 ms by default; the selected settings do not establish 20 Hz timing.
 
 For repeated tuning runs, set `KHONSHU_EUFS_KEEP_SIMULATOR=1` on the first invocation so the runner stops only the planner and leaves Gazebo open. Start later attempts with `KHONSHU_EUFS_REUSE_SIMULATOR=1`; add `KHONSHU_EUFS_RESET_WORLD=1` to reset the car and world before restarting the planner. Lap timeouts use wall time so Gazebo's accelerated simulation clock during global line setup does not consume the driving timeout. The simulator log for a kept session is saved in that run's output folder.
 
@@ -63,6 +63,22 @@ Useful topics:
 - `/khonshu/centerline` — map-frame `nav_msgs/Path` for visualization.
 - `/khonshu/trajectory` — atomic stamped `(x_m, y_m, target_speed_mps)` profile consumed by the follower.
 - `/ground_truth/odom` and `/ground_truth/cones` — EUFS development inputs.
+
+## FSDS Stage A integration in WSL
+
+The FSDS run requires the Windows simulator at `D:\FSDS\FSDS.exe`, its ROS 2 bridge at `~/fsds/ros2`, the built `~/fsds_ws`, and the project Python environment at `~/.venvs/khonshu`. The ROS setup script defaults to `~/fsds_ws/scripts/ros_env.sh`; the bridge reads `D:\FSDS\settings.json` through `/mnt/d/FSDS/settings.json`.
+
+From the repository root in WSL, run:
+
+```bash
+bash ros2/khonshu_fsds/run_fsds_stage_a.sh
+```
+
+The runner opens the Windows FSDS `TrainingMap` visibly if it is not already running, starts the ROS 2 bridge with `competition_mode:=false`, and launches the Stage A follower on an isolated ROS domain (42 by default) so an EUFS session can stay open. The adapter consumes `/fsds/testing_only/track` and `/fsds/testing_only/odom`, publishes `/fsds/control_command`, plans at 5 Hz with a 500 ms budget, and controls at 20 Hz. Defaults are track A, 2 m/s, and a fixed 1.0 m pure-pursuit lookahead. Set `KHONSHU_FSDS_TARGET_SPEED_MPS` or `KHONSHU_FSDS_TRACK` to change those values. After a completed lap, the runner stops its follower and any bridge it started; the Windows FSDS window stays open. Run data and logs go to the ignored `fsds_run_outputs/` directory.
+
+This uses FSDS ground truth to isolate planner and coordinate-frame portability. It does not validate the LiDAR/camera perception path, the FSDS mapping stack, or handling at competitive speed. A lap only counts when the adapter returns to the start pose after covering at least 50 m; inspect `metrics.csv`, `poses.csv`, and `planner.log` in the run folder.
+
+The first recorded FSDS run (`fsds_run_outputs/track_A_stage_a_20261203T180417Z`) completed the lap detector's 379.24 m circuit in 233.40 s with 196 ground-truth cones, 1,070 planner cycles, and no invalid plans. Mean and maximum planning times were 41.711 ms and 95.534 ms against the 500 ms budget. The driver observed consistent centerline following for the full lap with no visible cone contacts. Speed regulation was the observed issue: measured speed peaked at 7.76 m/s against the 2.0 m/s target. The logged path-error field has a 3.37 m median (6.22 m at the 90th percentile), which does not match the driver's visual assessment and needs metric/frame reconciliation before it is used to judge line quality. Stale-odometry/path warnings also occurred and recovered. This confirms a full-lap FSDS integration path, but not competitive-speed handling or an instrumented collision check.
 
 ## Recorded v0.2 results and open gates
 

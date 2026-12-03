@@ -58,6 +58,7 @@ class FsdsStageAFollower(Node):
         self.declare_parameter("control_frequency_hz", 20.0)
         self.declare_parameter("planning_budget_ms", 500.0)
         self.declare_parameter("lookahead_m", 1.0)
+        self.declare_parameter("lookahead_time_s", 0.4)
         self.declare_parameter("wheelbase_m", 1.53)
         self.declare_parameter("maximum_steering_angle_rad", 0.436)
         # FSDS uses negative control values for left steering and positive for right.
@@ -75,6 +76,9 @@ class FsdsStageAFollower(Node):
             self.get_parameter("planning_budget_ms").value
         )
         self._lookahead = float(self.get_parameter("lookahead_m").value)
+        self._lookahead_time_s = float(
+            self.get_parameter("lookahead_time_s").value
+        )
         self._wheelbase = float(self.get_parameter("wheelbase_m").value)
         self._maximum_steering = float(
             self.get_parameter("maximum_steering_angle_rad").value
@@ -92,6 +96,7 @@ class FsdsStageAFollower(Node):
             ("target_speed_mps", self._target_speed),
             ("planning_budget_ms", self._planning_budget_ms),
             ("lookahead_m", self._lookahead),
+            ("lookahead_time_s", self._lookahead_time_s),
             ("wheelbase_m", self._wheelbase),
             ("maximum_steering_angle_rad", self._maximum_steering),
             ("path_timeout_s", self._path_timeout),
@@ -191,7 +196,8 @@ class FsdsStageAFollower(Node):
         self.get_logger().info(
             "Stage A FSDS adapter ready: ground-truth map, "
             f"{self._target_speed:.1f} m/s target, "
-            f"{self._lookahead:.1f} m fixed lookahead"
+            f"{self._lookahead:.1f} m base lookahead / "
+            f"{self._lookahead_time_s:.1f} s speed horizon"
         )
 
     def _on_track(self, message: Track) -> None:
@@ -355,12 +361,15 @@ class FsdsStageAFollower(Node):
         local_y = -sin_yaw * dx + cos_yaw * dy
         distances = np.hypot(local_x, local_y)
         nearest = int(np.argmin(distances))
+        lookahead_m = max(
+            self._lookahead, max(0.0, speed) * self._lookahead_time_s
+        )
         target_index = nearest
         accumulated = 0.0
         for index in range(nearest + 1, len(world_path)):
             accumulated += float(np.linalg.norm(world_path[index] - world_path[index - 1]))
             target_index = index
-            if accumulated >= self._lookahead:
+            if accumulated >= lookahead_m:
                 break
         target_x, target_y = float(local_x[target_index]), float(local_y[target_index])
         target_distance = math.hypot(target_x, target_y)
@@ -402,7 +411,8 @@ class FsdsStageAFollower(Node):
             self.get_logger().info(
                 f"TRACKING lap_distance={lap_distance:.1f}m "
                 f"speed={speed:.2f}m/s target={target_speed:.2f}m/s "
-                f"path_error={path_error:.2f}m steering={steering:.3f} "
+                f"path_error={path_error:.2f}m lookahead={lookahead_m:.2f}m "
+            f"steering={steering:.3f} "
                 f"planner_age={path_age:.2f}s"
             )
             self._last_report_wall_time = now

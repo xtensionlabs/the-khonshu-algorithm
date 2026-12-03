@@ -386,10 +386,10 @@ class FsdsStageAFollower(Node):
         self._last_steering_angle = steering_angle
         steering = self._steering_sign * steering_angle / self._maximum_steering
 
-        target_speed = min(self._target_speed, 4.0)
+        target_speed = self._target_speed
         speed_error = target_speed - speed
-        throttle = max(0.0, min(0.25, 0.2 * speed_error))
-        brake = max(0.0, min(1.0, 1.5 * -speed_error))
+        throttle = max(0.0, min(0.4, 0.35 * speed_error))
+        brake = max(0.0, min(1.0, 0.5 * (-speed_error - 0.2)))
         if brake > 0.0:
             throttle = 0.0
         self._publish_command(throttle, steering, brake)

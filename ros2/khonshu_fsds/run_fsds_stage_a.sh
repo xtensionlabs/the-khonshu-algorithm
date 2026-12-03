@@ -146,6 +146,13 @@ if [[ "${BRIDGE_READY}" != "1" ]]; then
   exit 1
 fi
 
+echo "Resetting the FSDS car to its start location..."
+if ! timeout 30s ros2 service call /fsds/reset fs_msgs/srv/Reset \
+  "{wait_on_last_task: true}" >"${RUN_OUTPUT_DIR}/fsds_reset.log" 2>&1; then
+  echo "FSDS reset service failed. See ${RUN_OUTPUT_DIR}/fsds_reset.log" >&2
+  exit 1
+fi
+
 echo "Starting Stage A follower at ${TARGET_SPEED_MPS} m/s on FSDS track ${FSDS_TRACK}..."
 setsid python3 "${SCRIPT_DIR}/stage_a_follower.py" --ros-args \
   -p "target_speed_mps:=${TARGET_SPEED_MPS}" \

@@ -84,6 +84,12 @@ A fresh-world Stage A run at the new 5.0 m/s target completed 377.41 m in 98.85 
 
 Run `track_A_stage_a_20261203T195553Z` completed 372.43 m in 111.84 s with 196 cones, `cone_doo_counter=0`, 1,119 planning cycles, and 21 rejected plans. It used a 0.25 s speed filter, a 0.35 m/s deadband, a one-time 0.25 launch assist through 0.6 m/s, and a 0.10 cruise throttle cap. Mean speed was 4.78 m/s, the 90th percentile was 5.28 m/s, and peak speed was 6.40 m/s during launch; after the first 3 s, peak speed was 5.68 m/s and no tracking samples fell below 2 m/s. One-second mean speeds after launch ranged from 4.47 to 5.35 m/s. This removed the repeated high-speed bursts seen with the 0.20 cruise cap while keeping a full lap and zero recorded cone contacts. A 0.15 throttle cap from rest did not get the car moving, so the short launch assist is required by this FSDS setup. Stale-state and disconnected-route warnings recovered during the lap and remain a planner diagnostic to follow up. The ROS run logs remain in the ignored `fsds_run_outputs/` directory.
 
+### FSDS speed surges and near-stops
+
+For a repeated slow-then-surge trace, inspect `poses.csv` over the affected `lap_distance_m`: compare raw `speed_mps` with filtered `control_speed_mps` and the `throttle`/`brake` commands. Check `planner.log` at the same time for `stale_odometry`, `no_fresh_valid_stage_a_path`, or `planner_no_connected_forward_route`; those trigger fail-safe braking and should be diagnosed separately from a speed-loop surge. Check `metrics.csv` for the lap result and `cone_doo_counter`.
+
+The tested FSDS speed-loop settings are a 0.25 s speed filter, 0.35 m/s deadband, 0.25 throttle launch assist until measured speed reaches 0.6 m/s, 0.10 cruise throttle limit, and 0.25 brake limit. Do not use 0.15 as the launch throttle: the car did not break away from rest. A 0.20 cruise limit caused a corner slowdown to 1.1 m/s followed by an 8.6 m/s surge; lowering the cruise limit to 0.10 completed a lap with no post-launch samples below 2 m/s and no recorded cone contacts. Start each comparison with the runner's fresh-world reset so prior cone damage cannot confound the run.
+
 ## Recorded v0.2 results and open gates
 
 - The conservative EUFS rectangle run completed a clean lap, which the driver observed as a perfect lap. Configuration: 1.5 m/s cap, 0.25 G-G safety factor, 1.0 m steering lookahead, and 0.6 m speed preview. An earlier 3 m/s trial caused cone strikes and steering saturation.

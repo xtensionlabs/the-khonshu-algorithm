@@ -13,9 +13,10 @@ RMW_IMPLEMENTATION="${KHONSHU_RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
 CYCLONEDDS_CONFIG="${KHONSHU_CYCLONEDDS_CONFIG:-${SCRIPT_DIR}/cyclonedds_loopback.xml}"
 FSDS_TRACK="${KHONSHU_FSDS_TRACK:-A}"
 FSDS_MAP="${KHONSHU_FSDS_MAP:-/Game/TrainingMap?listen}"
-TARGET_SPEED_MPS="${KHONSHU_FSDS_TARGET_SPEED_MPS:-10.0}"
+TARGET_SPEED_MPS="${KHONSHU_FSDS_TARGET_SPEED_MPS:-5.0}"
 ROS_DOMAIN_ID="${KHONSHU_FSDS_ROS_DOMAIN_ID:-42}"
 KEEP_SIMULATOR="${KHONSHU_FSDS_KEEP_SIMULATOR:-1}"
+RESTART_SIMULATOR="${KHONSHU_FSDS_RESTART_SIMULATOR:-1}"
 LAP_TIMEOUT_S="${KHONSHU_FSDS_LAP_TIMEOUT_S:-600}"
 LAP_TIMEOUT_PARAMETER="${LAP_TIMEOUT_S}"
 if [[ "${LAP_TIMEOUT_PARAMETER}" != *.* ]]; then
@@ -78,6 +79,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+if [[ "${RESTART_SIMULATOR}" == "1" ]]; then
+  echo "Restarting FSDS to restore the track and cone state..."
+  powershell.exe -NoProfile -NonInteractive -Command \
+    'Get-Process -Name Blocks -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null; $_.WaitForExit(10000) | Out-Null }; Get-Process -Name FSDS -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null; $_.WaitForExit(5000) | Out-Null }; Get-Process -Name Blocks,FSDS -ErrorAction SilentlyContinue | Stop-Process -Force'
+  sleep 2
+fi
 
 export ROS_DOMAIN_ID
 export OPENBLAS_NUM_THREADS=1

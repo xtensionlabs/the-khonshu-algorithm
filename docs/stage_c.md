@@ -126,13 +126,15 @@ Model Predictive Path Integral control (Williams et al.) samples perturbed contr
 * **Warm start and determinism:** the nominal sequence shifts one step per cycle; sample 0 is the unperturbed previous nominal. A seeded generator makes identical input sequences give identical outputs.
 * **Horizon / rate:** default 2.0 s at 0.05 s steps (40 steps); 1.5–2.5 s is supported. Runtime is measured by `examples/benchmark_stage_c.py`. See "Measured runtime" below; **no 20 Hz claim is made beyond those measurements**. GPU acceleration is not used or needed to meet the measured numbers on the development machine, and remains optional future work.
 
-## EUFS ROS adapter and two-lap mode
+## EUFS ROS adapter and multi-lap mode
 
-`src/khonshu/stage_c/ros_adapter.py` connects the portable planner to the EUFS node. It requires the complete, color-resolved `/ground_truth/track` map on the `map` frame; `/ground_truth/cones` remains the local observation used by Stage A. SLAM or partial perception maps are not supported by this adapter. C1 and its Stage B reference profile are built once before the follower receives a launchable path. The EUFS line uses 2 cm dense footprint verification while keeping the required 0.20 m margin. C2 runs on each cone update, verifies its local path, and hands that geometry to Stage B for a fresh speed profile. If the verified MPPI path is too short, the adapter explicitly reports `STAGE_C_GLOBAL_FALLBACK` and publishes the already-verified C1 line; an MPPI deadline miss remains a stop. The existing pure-pursuit follower follows the profiled path; MPPI controls are not sent directly to the simulator.
+`src/khonshu/stage_c/ros_adapter.py` connects the portable planner to the EUFS node. It requires the complete, color-resolved `/ground_truth/track` map on the `map` frame; `/ground_truth/cones` remains the local observation used by Stage A. SLAM or partial perception maps are not supported by this adapter. C1 and its Stage B reference profile are built once before the follower receives a launchable path. The EUFS line uses 2 cm dense footprint verification with a 0.65 m clearance margin to allow for follower tracking error. C2 runs on each cone update, verifies its local path, and hands that geometry to Stage B for a fresh speed profile. The configured rollout horizon is extended as needed to cover at least 3 m at the speed cap. If MPPI is invalid or its verified local preview is shorter than 3 m, the adapter reports `STAGE_C_GLOBAL_FALLBACK` and publishes a forward 12 m segment of the already-verified C1 line. A deadline miss therefore uses the verified C1 path rather than publishing a short or empty path. The existing pure-pursuit follower follows the profiled path; MPPI controls are not sent directly to the simulator.
 
-The runner accepts `stage_a`, `stage_c`, `stage_a_then_c`, and `fasttube` through `KHONSHU_EUFS_PLANNER_BACKEND`. Its default is `stage_a_then_c`: Stage A drives lap one; Stage C is requested for lap two only after a clean first lap. Clean means the planner and follower reported no stop after motion began, the state machine did not enter an emergency state, the sampled ground-truth vehicle rectangle did not intersect a cone, and the last planner status is valid at the lap boundary. If any gate fails, the follower stops and Stage C is not enabled. It remains stopped while the Stage C planner prepares the next path.
+The runner accepts `stage_a`, `stage_c`, `stage_a_then_c`, and `fasttube` through `KHONSHU_EUFS_PLANNER_BACKEND`. Its default is a five-lap `stage_a_then_c` run: Stage A drives lap one; Stage C starts on lap two only after a clean first lap. Clean means the planner and follower reported no stop after motion began, the state machine did not enter an emergency state, the sampled ground-truth vehicle rectangle did not intersect a cone, and the last planner status is valid at the lap boundary. If any gate fails, the follower stops and Stage C is not enabled. It remains stopped while the Stage C planner prepares the next path.
 
-The EUFS adapter defaults to 256 MPPI samples, a 1.5 s horizon, and a 50 ms hard MPPI deadline. A deadline miss is an explicit stop. This is a simulator integration setting; it does not establish a 20 Hz rate.
+In EUFS `stage_a_then_c` mode, Stage A's specific `no_connected_forward_route` result uses the verified forward C1 segment as a recovery path. This handles the small-track section where every local start segment is rejected for cone clearance. Other Stage A failures still publish an explicit stop. The recovery path keeps lap one eligible for the clean-lap gate only if the follower completes without a stop or cone contact.
+
+The EUFS runner defaults to 256 MPPI samples, a 3.0 s base horizon, a 3 m minimum local preview, and a 10 s planning allowance. Its Stage C profile ceiling defaults to 10 m/s; curvature and the 0.25 G-G safety factor lower targets where needed. The follower uses a 1.0 m base lookahead extended by measured speed over 0.8 s. These settings completed the five-lap `small_track` validation documented in `docs/testing.md`; they do not establish a 20 Hz rate or guarantee that an unvalidated course is safe at the same speed.
 
 ## Acceptance criteria and status
 
@@ -146,7 +148,7 @@ The EUFS adapter defaults to 256 MPPI samples, a 1.5 s horizon, and a 50 ms hard
 | 6 | Stage B receives zero-speed geometry and recomputes | Done — `test_stage_c_feeds_stage_b...`, `test_a_changed_line_gets_a_changed_profile` |
 | 7 | MPPI deterministic, bounded, avoids injected cone, reports infeasibility | Done — 10 tests |
 | 8 | Runtime benchmarked, not assumed | Done on the development machine only |
-| 9 | EUFS ROS integration | Adapter and clean-lap Stage A-to-Stage C gate implemented; simulator validation pending. Record lap outcomes, cone contacts, stop reasons, MPPI latency, and tracking error. |
+| 9 | Simulator integration | Five-lap Stage A-to-C runs completed cleanly in EUFS `small_track` and FSDS track A. The EUFS 10 m/s ceiling was curvature-limited to a measured 8.32 m/s peak. Other courses, perception maps, and real-vehicle behavior still need validation. |
 
 ## Measured runtime (development machine)
 
@@ -189,7 +191,7 @@ src/khonshu/stage_c/
   racing_line.py GlobalRacingLinePlanner, RacingLine (SQP + bound tightening)
   pipeline.py    StageCPlanner: racing line -> Stage B, explicit stops
   mppi.py        ReferenceLine, MPPIConfig, MPPIPlanner, MPPIResult
-  ros_adapter.py EUFS bridge: closed map -> C1 -> C2 -> Stage B local path
+  ros_adapter.py simulator-neutral bridge: closed map -> C1 -> C2 -> Stage B local path
 tests/test_stage_c.py        corridor, spline, QP, failure, clearance, Stage B chain
 tests/test_stage_c_mppi.py   deterministic MPPI behavior
 examples/benchmark_stage_c.py  measured runtimes

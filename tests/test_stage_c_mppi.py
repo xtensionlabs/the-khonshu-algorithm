@@ -4,21 +4,31 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from khonshu import GGEnvelope, StageBConfig, StageBPlanner, VehicleState
+from khonshu import (
+    GGEnvelope,
+    StageBConfig,
+    StageBPlanner,
+    Trajectory,
+    TrajectoryPoint,
+    VehicleState,
+)
 from khonshu.scenarios import closed_track_cones
 from khonshu.stage_c import (
     MPPIConfig,
     MPPIPlanner,
+    MPPIResult,
     ReferenceLine,
     StageCConfig,
     StageCPlanner,
     build_corridor,
     build_track_map,
 )
+from khonshu.stage_c.ros_adapter import StageCAdapter
 
 
 def stadium(straight=40.0, radius=12.0, step=0.1):
@@ -234,3 +244,130 @@ def test_local_geometry_is_reprofiled_by_stage_b(world):
     speeds = np.array([p.target_speed_mps for p in profiled.points])
     assert np.isfinite(speeds).all() and speeds.max() > 0.0
     assert [(p.x, p.y) for p in profiled.points] == [(p.x, p.y) for p in geometry.points]
+
+
+def test_local_geometry_curvature_uses_rollout_heading():
+    distance = np.linspace(0.0, 6.0, 121)
+    radius = 8.0
+    heading = distance / radius
+    x = radius * np.sin(heading)
+    y = radius * (1.0 - np.cos(heading))
+    # Small integration noise in XY should not become a large curvature spike
+    # after resampling and differentiating the short local path twice.
+    y += 0.003 * np.sin(2.0 * math.pi * distance / 0.4)
+    states = np.column_stack(
+        (x, y, heading, np.full_like(distance, 3.0), np.zeros_like(distance))
+    )
+    result = MPPIResult(valid=True, reason="", states=states)
+
+    geometry = result.geometry_trajectory(spacing_m=0.25)
+
+    assert geometry.valid
+    curvature = np.asarray([point.curvature_per_m for point in geometry.points])
+    assert np.allclose(curvature, 1.0 / radius, atol=1e-2)
+
+
+def test_invalid_mppi_cycle_falls_back_to_verified_global_profile():
+    global_trajectory = Trajectory(
+        "map",
+        0.0,
+        (
+            TrajectoryPoint(0.0, 0.0, 0.0, 0.0, 4.0),
+            TrajectoryPoint(1.0, 1.0, 0.0, 0.0, 4.5),
+        ),
+        valid=True,
+        emergency_stop=False,
+    )
+
+    class RejectedMPPI:
+        _index = 95
+
+        @staticmethod
+        def plan(*_args, **_kwargs):
+            return SimpleNamespace(
+                valid=False,
+                reason="mppi_cone_clearance_below_margin",
+                diagnostics={"samples": 256},
+            )
+
+    adapter = object.__new__(StageCAdapter)
+    adapter.mppi = RejectedMPPI()
+    count = 100
+    angles = np.arange(count) * (2.0 * np.pi / count)
+    radius = count * 0.5 / (2.0 * np.pi)
+    adapter.reference = SimpleNamespace(
+        xy=np.column_stack((radius * np.cos(angles), radius * np.sin(angles))),
+        heading_rad=angles + np.pi / 2.0,
+        speed_mps=np.linspace(4.0, 8.0, count),
+        spacing_m=0.5,
+    )
+    adapter.fallback_preview_length_m = 12.0
+    adapter.global_result = SimpleNamespace(trajectory=global_trajectory)
+
+    result = adapter.plan(VehicleState(0.0, 0.0, 0.0, 4.0, 0.0), 0.0, [])
+
+    assert result.trajectory is not global_trajectory
+    assert len(result.trajectory.points) == 25
+    assert result.trajectory.points[0].x == pytest.approx(
+        adapter.reference.xy[95, 0]
+    )
+    assert result.trajectory.points[0].target_speed_mps == pytest.approx(
+        adapter.reference.speed_mps[95]
+    )
+    assert result.trajectory.points[-1].s_m == pytest.approx(12.0, abs=0.06)
+    assert result.diagnostics["fallback_start_index"] == 95
+    assert np.all(np.diff([point.s_m for point in result.trajectory.points]) > 0.0)
+    assert result.diagnostics["mode"] == "global_fallback"
+    assert result.diagnostics["fallback_reason"] == "mppi_cone_clearance_below_margin"
+
+    recovery = adapter.verified_global_fallback(
+        VehicleState(0.0, 0.0, 0.0, 4.0, 0.0),
+        "stage_a_no_connected_forward_route",
+    )
+    assert recovery.diagnostics["mode"] == "global_fallback"
+    assert recovery.diagnostics["fallback_reason"] == (
+        "stage_a_no_connected_forward_route"
+    )
+    assert len(recovery.trajectory.points) == 25
+
+
+def test_short_mppi_preview_falls_back_before_follower_runs_out_of_path():
+    class ShortMPPI:
+        _index = 95
+
+        @staticmethod
+        def plan(*_args, **_kwargs):
+            distance = np.arange(0.0, 2.0, 0.05)
+            states = np.column_stack(
+                (
+                    distance,
+                    np.zeros_like(distance),
+                    np.zeros_like(distance),
+                    np.full_like(distance, 3.0),
+                    np.zeros_like(distance),
+                )
+            )
+            return MPPIResult(valid=True, reason="", states=states)
+
+    adapter = object.__new__(StageCAdapter)
+    adapter.mppi = ShortMPPI()
+    count = 100
+    angles = np.arange(count) * (2.0 * np.pi / count)
+    radius = count * 0.5 / (2.0 * np.pi)
+    adapter.reference = SimpleNamespace(
+        xy=np.column_stack((radius * np.cos(angles), radius * np.sin(angles))),
+        heading_rad=angles + np.pi / 2.0,
+        speed_mps=np.full(count, 3.0),
+        spacing_m=0.5,
+    )
+    adapter.fallback_preview_length_m = 12.0
+    adapter.minimum_local_preview_m = 3.0
+
+    result = adapter.plan(VehicleState(0.0, 0.0, 0.0, 3.0, 0.0), 0.0, [])
+
+    assert result.diagnostics["mode"] == "global_fallback"
+    assert result.diagnostics["fallback_reason"].startswith(
+        "local_preview_too_short:"
+    )
+    assert result.diagnostics["local_geometry_length_m"] < 3.0
+    assert result.trajectory.points[-1].s_m == pytest.approx(12.0, abs=0.06)

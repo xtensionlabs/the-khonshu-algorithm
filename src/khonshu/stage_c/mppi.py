@@ -323,8 +323,13 @@ class MPPIResult:
             return stop
         grid = np.arange(0.0, arc_k[-1], spacing_m)
         x, y = np.interp(grid, arc_k, xy_k[:, 0]), np.interp(grid, arc_k, xy_k[:, 1])
-        heading = np.unwrap(np.arctan2(np.gradient(y), np.gradient(x)))
-        kappa = np.gradient(heading, grid)
+        # Use the kinematic rollout heading to estimate local curvature. A
+        # second derivative of the short, resampled XY path amplifies tiny
+        # position noise into extreme curvature and needlessly collapses the
+        # Stage B speed profile.
+        heading = np.unwrap(self.states[keep, 2])
+        state_curvature = np.gradient(heading, arc_k)
+        kappa = np.interp(grid, arc_k, state_curvature)
         points = tuple(
             TrajectoryPoint(float(grid[i]), float(x[i]), float(y[i]), float(kappa[i]), 0.0)
             for i in range(len(grid))

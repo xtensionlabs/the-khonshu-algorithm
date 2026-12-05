@@ -12,23 +12,46 @@ KEEP_SIMULATOR="${KHONSHU_EUFS_KEEP_SIMULATOR:-0}"
 REUSE_SIMULATOR="${KHONSHU_EUFS_REUSE_SIMULATOR:-0}"
 RESET_WORLD="${KHONSHU_EUFS_RESET_WORLD:-0}"
 PUBLISH_CONSTRUCTION=false
+if [[ "${KHONSHU_PUBLISH_CONSTRUCTION_MARKERS:-false}" == "1" || \
+      "${KHONSHU_PUBLISH_CONSTRUCTION_MARKERS:-false}" == "true" || \
+      "${KHONSHU_PUBLISH_CONSTRUCTION_MARKERS:-false}" == "TRUE" ]]; then
+  PUBLISH_CONSTRUCTION=true
+fi
+as_ros_double() {
+  local value="$1"
+  if [[ "${value}" =~ ^-?[0-9]+$ ]]; then
+    printf '%s.0' "${value}"
+  else
+    printf '%s' "${value}"
+  fi
+}
 ROS_ENV_SCRIPT="${KHONSHU_ROS_ENV_SCRIPT:-${HOME}/fsds_ws/scripts/ros_env.sh}"
 EUFS_WORKSPACE="${KHONSHU_EUFS_WS:-${HOME}/eufs_ws}"
 KHONSHU_PYTHON_ENV="${KHONSHU_PYTHON_ENV:-${HOME}/.venvs/khonshu}"
 EUFS_LAUNCH_FILE="${EUFS_WORKSPACE}/src/eufs_sim/eufs_launcher/launch/simulation.launch.py"
 EUFS_TRACK="${KHONSHU_EUFS_TRACK:-small_track}"
-STAGE_A_BUDGET_MS="${KHONSHU_STAGE_A_BUDGET_MS:-500.0}"
-STAGE_B_BUDGET_MS="${KHONSHU_STAGE_B_BUDGET_MS:-200.0}"
-STAGE_B_MAXIMUM_SPEED_MPS="${KHONSHU_STAGE_B_MAXIMUM_SPEED_MPS:-1.5}"
-STAGE_B_SAFETY_FACTOR="${KHONSHU_STAGE_B_SAFETY_FACTOR:-0.25}"
-STAGE_A_MAP_RANGE_M="${KHONSHU_STAGE_A_MAP_RANGE_M:-25.0}"
-STAGE_A_START_DISTANCE_M="${KHONSHU_STAGE_A_START_DISTANCE_M:-8.0}"
-FOLLOWER_PATH_TIMEOUT_S="${KHONSHU_EUFS_PATH_TIMEOUT_S:-0.8}"
+STAGE_A_BUDGET_MS="$(as_ros_double "${KHONSHU_STAGE_A_BUDGET_MS:-30000.0}")"
+STAGE_B_BUDGET_MS="$(as_ros_double "${KHONSHU_STAGE_B_BUDGET_MS:-10000.0}")"
+STAGE_B_MAXIMUM_SPEED_MPS="$(as_ros_double "${KHONSHU_STAGE_B_MAXIMUM_SPEED_MPS:-1.5}")"
+STAGE_C_MAXIMUM_SPEED_MPS="$(as_ros_double "${KHONSHU_STAGE_C_MAXIMUM_SPEED_MPS:-10.0}")"
+STAGE_C_REFERENCE_START_SPEED_MPS="$(as_ros_double "${KHONSHU_STAGE_C_REFERENCE_START_SPEED_MPS:-${STAGE_C_MAXIMUM_SPEED_MPS}}")"
+STAGE_B_SAFETY_FACTOR="$(as_ros_double "${KHONSHU_STAGE_B_SAFETY_FACTOR:-0.25}")"
+STAGE_C_STAGE_B_BUDGET_MS="$(as_ros_double "${KHONSHU_STAGE_C_STAGE_B_BUDGET_MS:-10000.0}")"
+STAGE_C_MPPI_HORIZON_S="$(as_ros_double "${KHONSHU_STAGE_C_MPPI_HORIZON_S:-3.0}")"
+STAGE_C_MPPI_DEADLINE_MS="$(as_ros_double "${KHONSHU_STAGE_C_MPPI_DEADLINE_MS:-10000.0}")"
+STAGE_C_MINIMUM_LOCAL_PREVIEW_M="$(as_ros_double "${KHONSHU_STAGE_C_MINIMUM_LOCAL_PREVIEW_M:-3.0}")"
+STAGE_C_CLEARANCE_MARGIN_M="$(as_ros_double "${KHONSHU_STAGE_C_CLEARANCE_MARGIN_M:-0.65}")"
+EUFS_LOOKAHEAD_M="$(as_ros_double "${KHONSHU_EUFS_LOOKAHEAD_M:-1.0}")"
+EUFS_LOOKAHEAD_TIME_S="$(as_ros_double "${KHONSHU_EUFS_LOOKAHEAD_TIME_S:-0.8}")"
+EUFS_SPEED_PREVIEW_TIME_S="$(as_ros_double "${KHONSHU_EUFS_SPEED_PREVIEW_TIME_S:-0.3}")"
+STAGE_A_MAP_RANGE_M="$(as_ros_double "${KHONSHU_STAGE_A_MAP_RANGE_M:-25.0}")"
+STAGE_A_START_DISTANCE_M="$(as_ros_double "${KHONSHU_STAGE_A_START_DISTANCE_M:-8.0}")"
+FOLLOWER_PATH_TIMEOUT_S="$(as_ros_double "${KHONSHU_EUFS_PATH_TIMEOUT_S:-60.0}")"
 PLANNER_BACKEND="${KHONSHU_EUFS_PLANNER_BACKEND:-stage_a_then_c}"
 DEFAULT_LAP_COUNT=1
 ENABLE_STAGE_C_AFTER_CLEAN_LAP=false
 if [[ "${PLANNER_BACKEND}" == "stage_a_then_c" ]]; then
-  DEFAULT_LAP_COUNT=2
+  DEFAULT_LAP_COUNT=5
   ENABLE_STAGE_C_AFTER_CLEAN_LAP=true
 fi
 LAP_COUNT_TARGET="${KHONSHU_EUFS_LAP_COUNT:-${DEFAULT_LAP_COUNT}}"
@@ -49,20 +72,16 @@ if [[ "${PLANNER_BACKEND}" != "stage_a_then_c" ]] && (( LAP_COUNT_TARGET > 1 ));
   exit 2
 fi
 if (( LAP_COUNT_TARGET >= 2 )); then
-  DEFAULT_LAP_TIMEOUT_S=260.0
+  DEFAULT_LAP_TIMEOUT_S=900.0
 else
   DEFAULT_LAP_TIMEOUT_S=160.0
 fi
-LAP_TIMEOUT_S="${KHONSHU_EUFS_LAP_TIMEOUT_S:-${DEFAULT_LAP_TIMEOUT_S}}"
-LAP_START_RADIUS_M="${KHONSHU_EUFS_LAP_START_RADIUS_M:-1.5}"
+LAP_TIMEOUT_S="$(as_ros_double "${KHONSHU_EUFS_LAP_TIMEOUT_S:-${DEFAULT_LAP_TIMEOUT_S}}")"
+LAP_START_RADIUS_M="$(as_ros_double "${KHONSHU_EUFS_LAP_START_RADIUS_M:-1.5}")"
 RUN_OUTPUT_ROOT="${KHONSHU_EUFS_OUTPUT_DIR:-${REPO_ROOT}/eufs_run_outputs}"
 RUN_ID="${KHONSHU_EUFS_RUN_ID:-${EUFS_TRACK}_${STAGE_B_MAXIMUM_SPEED_MPS}mps_${STAGE_B_SAFETY_FACTOR}sf_${PLANNER_BACKEND}_$(date -u +%Y%m%dT%H%M%SZ)}"
 RUN_OUTPUT_DIR="${RUN_OUTPUT_ROOT}/${RUN_ID}"
 mkdir -p "${RUN_OUTPUT_DIR}"
-if [[ "${SHOW_RVIZ}" == "1" ]]; then
-  PUBLISH_CONSTRUCTION=true
-fi
-
 for required_path in \
   "${ROS_ENV_SCRIPT}" \
   "${KHONSHU_PYTHON_ENV}/bin/activate" \
@@ -75,9 +94,9 @@ done
 
 cleanup() {
   local exit_code=$?
-  local -a cleanup_pids=("${FOLLOWER_PID}" "${PREVIEW_PID}" "${RVIZ_PID}")
+  local -a cleanup_pids=("${FOLLOWER_PID}" "${PREVIEW_PID}")
   if [[ "${KEEP_SIMULATOR}" != "1" ]]; then
-    cleanup_pids+=("${SIM_PID}")
+    cleanup_pids+=("${RVIZ_PID}" "${SIM_PID}")
   fi
   trap - EXIT INT TERM
   for pid in "${cleanup_pids[@]}"; do
@@ -105,6 +124,10 @@ trap cleanup EXIT INT TERM
 source "${ROS_ENV_SCRIPT}"
 source "${KHONSHU_PYTHON_ENV}/bin/activate"
 export EUFS_MASTER="${EUFS_WORKSPACE}"
+export GAZEBO_MASTER_URI="${KHONSHU_EUFS_GAZEBO_MASTER_URI:-http://127.0.0.1:11345}"
+export GAZEBO_IP="${KHONSHU_EUFS_GAZEBO_IP:-127.0.0.1}"
+export GZ_IP="${KHONSHU_EUFS_GZ_IP:-127.0.0.1}"
+export IGN_IP="${KHONSHU_EUFS_IGN_IP:-${GZ_IP}}"
 export PYTHONPATH="${REPO_ROOT}/src:${PYTHONPATH:-}"
 export PYTHONUNBUFFERED=1
 export NUMBA_NUM_THREADS="${KHONSHU_NUMBA_THREADS:-4}"
@@ -117,8 +140,12 @@ echo "Numba threading layer: ${NUMBA_THREADING_LAYER}"
 if [[ "${PLANNER_BACKEND}" == "stage_a_then_c" ]]; then
   echo "Stage C will enable on lap 2 only after a clean Stage A lap 1."
 fi
-echo "Stage A planning deadline: ${STAGE_A_BUDGET_MS} ms"
+echo "Stage A planning allowance: ${STAGE_A_BUDGET_MS} ms"
+echo "Stage B planning allowance: ${STAGE_B_BUDGET_MS} ms"
+echo "Stage C MPPI planning allowance: ${STAGE_C_MPPI_DEADLINE_MS} ms"
 echo "Stage B maximum speed: ${STAGE_B_MAXIMUM_SPEED_MPS} m/s"
+echo "Stage C maximum speed: ${STAGE_C_MAXIMUM_SPEED_MPS} m/s"
+echo "Stage C rolling seam speed: ${STAGE_C_REFERENCE_START_SPEED_MPS} m/s"
 echo "Stage B safety factor: ${STAGE_B_SAFETY_FACTOR}"
 if [[ "${REUSE_SIMULATOR}" == "1" ]]; then
   echo "Reusing the existing Gazebo session."
@@ -140,8 +167,18 @@ if [[ "${REUSE_SIMULATOR}" == "1" ]]; then
     exit 1
   fi
   if [[ "${RESET_WORLD}" == "1" ]]; then
-    echo "Resetting the Gazebo world before restarting the planner..."
-    ros2 service call /reset_world std_srvs/srv/Empty "{}"
+    echo "Resetting the Gazebo world, car, cones, and autonomous state..."
+    if ! timeout --signal=INT --kill-after=2s 20s \
+      ros2 service call /reset_world std_srvs/srv/Empty "{}"; then
+      echo "Gazebo world reset did not complete within 20 seconds; refusing to start a lap." >&2
+      exit 1
+    fi
+    for reset_service in /ros_can/reset /ros_can/reset_vehicle_pos /ros_can/reset_cone_pos; do
+      if ! timeout --signal=INT --kill-after=2s 10s \
+        ros2 service call "${reset_service}" std_srvs/srv/Trigger "{}"; then
+        echo "Warning: ${reset_service} did not respond within 10 seconds; the follower will verify the reset pose and cone map before driving." >&2
+      fi
+    done
   fi
 else
   if [[ "${KEEP_SIMULATOR}" == "1" ]]; then
@@ -171,7 +208,7 @@ fi
 echo "Starting the selected Khonshu planner backend..."
 setsid bash "${SCRIPT_DIR}/run_preview.sh" --ros-args \
   -p use_sim_time:=true \
-  -p cones_topic:=/ground_truth/cones \
+  -p cones_topic:=/ground_truth/track \
   -p stage_c_map_topic:=/ground_truth/track \
   -p state_topic:=/ground_truth/odom \
   -p state_type:=nav_msgs/Odometry \
@@ -182,14 +219,18 @@ setsid bash "${SCRIPT_DIR}/run_preview.sh" --ros-args \
   -p stage_a_maximum_start_distance_m:="${STAGE_A_START_DISTANCE_M}" \
   -p trajectory_topic:=/khonshu/trajectory \
   -p stage_b_maximum_speed_mps:="${STAGE_B_MAXIMUM_SPEED_MPS}" \
+  -p stage_c_maximum_speed_mps:="${STAGE_C_MAXIMUM_SPEED_MPS}" \
+  -p stage_c_reference_start_speed_mps:="${STAGE_C_REFERENCE_START_SPEED_MPS}" \
   -p stage_b_safety_factor:="${STAGE_B_SAFETY_FACTOR}" \
   -p stage_b_maximum_cycle_time_ms:="${STAGE_B_BUDGET_MS}" \
-  -p stage_c_stage_b_maximum_cycle_time_ms:="${KHONSHU_STAGE_C_STAGE_B_BUDGET_MS:-100.0}" \
+  -p stage_c_stage_b_maximum_cycle_time_ms:="${STAGE_C_STAGE_B_BUDGET_MS}" \
   -p stage_c_mppi_samples:="${KHONSHU_STAGE_C_MPPI_SAMPLES:-256}" \
-  -p stage_c_mppi_horizon_s:="${KHONSHU_STAGE_C_MPPI_HORIZON_S:-1.5}" \
-  -p stage_c_mppi_deadline_ms:="${KHONSHU_STAGE_C_MPPI_DEADLINE_MS:-50.0}" \
+  -p stage_c_mppi_horizon_s:="${STAGE_C_MPPI_HORIZON_S}" \
+  -p stage_c_mppi_deadline_ms:="${STAGE_C_MPPI_DEADLINE_MS}" \
+  -p stage_c_minimum_local_preview_m:="${STAGE_C_MINIMUM_LOCAL_PREVIEW_M}" \
   -p stage_c_max_tightening_rounds:="${KHONSHU_STAGE_C_MAX_TIGHTENING_ROUNDS:-8}" \
   -p stage_c_dense_spacing_m:="${KHONSHU_STAGE_C_DENSE_SPACING_M:-0.02}" \
+  -p stage_c_clearance_margin_m:="${STAGE_C_CLEARANCE_MARGIN_M}" \
   -p warm_up:=false \
   -p publish_construction_markers:=${PUBLISH_CONSTRUCTION} \
   -p maximum_cycle_time_ms:="${STAGE_A_BUDGET_MS}" &
@@ -204,17 +245,17 @@ else
   echo "RViz disabled for this run; the visible Gazebo course remains open."
 fi
 
-echo "Starting profile-driven pure pursuit on /cmd; it exits after one lap or timeout..."
+echo "Starting profile-driven pure pursuit on /cmd for ${LAP_COUNT_TARGET} lap(s)..."
 setsid python3 "${SCRIPT_DIR}/eufs_pure_pursuit.py" --ros-args \
   -p use_sim_time:=true \
   -p trajectory_topic:=/khonshu/trajectory \
   -p state_topic:=/ground_truth/odom \
-  -p cones_topic:=/ground_truth/cones \
+  -p cones_topic:=/ground_truth/track \
   -p command_topic:=/cmd \
-  -p lookahead_m:="${KHONSHU_EUFS_LOOKAHEAD_M:-1.0}" \
-  -p lookahead_time_s:="${KHONSHU_EUFS_LOOKAHEAD_TIME_S:-0.4}" \
+  -p lookahead_m:="${EUFS_LOOKAHEAD_M}" \
+  -p lookahead_time_s:="${EUFS_LOOKAHEAD_TIME_S}" \
   -p speed_preview_m:=0.6 \
-  -p speed_preview_time_s:="${KHONSHU_EUFS_SPEED_PREVIEW_TIME_S:-0.3}" \
+  -p speed_preview_time_s:="${EUFS_SPEED_PREVIEW_TIME_S}" \
   -p lap_detection_enabled:=true \
   -p lap_count_target:="${LAP_COUNT_TARGET}" \
   -p enable_stage_c_after_clean_lap:="${ENABLE_STAGE_C_AFTER_CLEAN_LAP}" \

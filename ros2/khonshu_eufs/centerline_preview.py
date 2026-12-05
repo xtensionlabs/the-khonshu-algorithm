@@ -34,7 +34,7 @@ from khonshu import (
     StageBPlanner,
     VehicleState,
 )
-from khonshu.stage_c.ros_adapter import StageCRosAdapter
+from khonshu.stage_c.ros_adapter import StageCAdapter
 
 VehicleStateMessage: TypeAlias = CarState | Odometry
 
@@ -85,6 +85,7 @@ class CenterlinePreview(Node):
         self.declare_parameter("map_frame", "map")
         self.declare_parameter("base_frame", "base_footprint")
         self.declare_parameter("state_time_tolerance_s", 0.1)
+        self.declare_parameter("planning_min_period_s", 0.25)
         self.declare_parameter("maximum_cycle_time_ms", 30.0)
         self.declare_parameter("marker_topic", "/khonshu/markers")
         self.declare_parameter("path_topic", "/khonshu/centerline")
@@ -95,7 +96,9 @@ class CenterlinePreview(Node):
         self.declare_parameter("warm_up", True)
         self.declare_parameter("planner_backend", "stage_a")
         self.declare_parameter("stage_b_maximum_speed_mps", 1.5)
-        self.declare_parameter("stage_b_safety_factor", 0.25)
+        self.declare_parameter("stage_c_maximum_speed_mps", 1.5)
+        self.declare_parameter("stage_c_reference_start_speed_mps", 0.0)
+        self.declare_parameter("stage_b_safety_factor", 0.5)
         self.declare_parameter("stage_b_maximum_cycle_time_ms", 100.0)
         self.declare_parameter("stage_c_stage_b_maximum_cycle_time_ms", 100.0)
         self.declare_parameter("stage_b_gg_speed_mps", [0.0, 30.0])
@@ -108,11 +111,13 @@ class CenterlinePreview(Node):
         self.declare_parameter("stage_c_maximum_steering_angle_rad", 0.45)
         self.declare_parameter("stage_c_maximum_steering_rate_rad_s", 0.8)
         self.declare_parameter("stage_c_maximum_cone_gap_m", 6.0)
+        self.declare_parameter("stage_c_clearance_margin_m", 0.65)
         self.declare_parameter("stage_c_max_tightening_rounds", 8)
         self.declare_parameter("stage_c_dense_spacing_m", 0.02)
         self.declare_parameter("stage_c_mppi_samples", 256)
         self.declare_parameter("stage_c_mppi_horizon_s", 1.5)
-        self.declare_parameter("stage_c_mppi_deadline_ms", 50.0)
+        self.declare_parameter("stage_c_mppi_deadline_ms", 180.0)
+        self.declare_parameter("stage_c_minimum_local_preview_m", 3.0)
         self.declare_parameter("publish_construction_markers", False)
         self._publish_construction_markers = bool(
             self.get_parameter("publish_construction_markers").value
@@ -144,6 +149,15 @@ class CenterlinePreview(Node):
         )
         if self._state_time_tolerance_s <= 0.0:
             raise ValueError("state_time_tolerance_s must be positive")
+        self._planning_min_period_s = float(
+            self.get_parameter("planning_min_period_s").value
+        )
+        if (
+            not math.isfinite(self._planning_min_period_s)
+            or self._planning_min_period_s <= 0.0
+        ):
+            raise ValueError("planning_min_period_s must be finite and positive")
+        self._last_plan_wall_s = 0.0
         self._state_samples = deque(maxlen=100)
         self._state_lock = Lock()
         self._logged_first_state = False
@@ -154,7 +168,7 @@ class CenterlinePreview(Node):
         self._stage_c_requested = False
         self._stage_c_active = False
         self._stage_c_init_attempted = False
-        self._stage_c_adapter: StageCRosAdapter | None = None
+        self._stage_c_adapter: StageCAdapter | None = None
         self._stage_c_setup_error = ""
         self._stage_c_map_cones: list[Cone] | None = None
         self._logged_stage_c_map = False
@@ -250,13 +264,13 @@ class CenterlinePreview(Node):
             self._state_message_type,
             self.get_parameter("state_topic").value,
             self._on_state,
-            10,
+            1,
         )
         self._cones_sub = self.create_subscription(
             ConeArrayWithCovariance,
             self.get_parameter("cones_topic").value,
             self._on_cones,
-            10,
+            1,
         )
         self._stage_c_enable_sub = self.create_subscription(
             String,
@@ -305,6 +319,18 @@ class CenterlinePreview(Node):
         offset_s = abs(self._stamp_seconds(nearest.header.stamp) - target_s)
         return nearest if offset_s <= self._state_time_tolerance_s else None
 
+    def _latest_state(self) -> VehicleStateMessage | None:
+        """Return the newest pose for a map-frame track update.
+
+        EUFS republishes its static, map-frame track independently from the
+        odometry stream. Their header stamps can differ by much more than a
+        control cycle, even though the map points do not need transforming.
+        Use the newest pose rather than dropping that planning update.
+        """
+
+        with self._state_lock:
+            return self._state_samples[-1] if self._state_samples else None
+
     def _on_cones(self, msg: ConeArrayWithCovariance) -> None:
         stamp = msg.header.stamp
         cone_frame = msg.header.frame_id or self._map_frame
@@ -315,7 +341,11 @@ class CenterlinePreview(Node):
                 f"Received first cone batch count={cone_count} "
                 f"frame={cone_frame} stamp={self._stamp_seconds(stamp):.3f}"
             )
-        state_msg = self._state_for_stamp(stamp)
+        state_msg = (
+            self._latest_state()
+            if cone_frame == self._map_frame
+            else self._state_for_stamp(stamp)
+        )
         if state_msg is None:
             if not self._logged_first_match:
                 self._logged_first_match = True
@@ -333,9 +363,15 @@ class CenterlinePreview(Node):
             offset_s = abs(
                 self._stamp_seconds(state_msg.header.stamp) - self._stamp_seconds(stamp)
             )
-            self.get_logger().info(
-                f"Matched cone and state stamps; offset={offset_s * 1000.0:.1f} ms"
-            )
+            if cone_frame == self._map_frame:
+                self.get_logger().info(
+                    "Using newest vehicle state for map-frame cone updates; "
+                    f"header offset={offset_s * 1000.0:.1f} ms"
+                )
+            else:
+                self.get_logger().info(
+                    f"Matched cone and state stamps; offset={offset_s * 1000.0:.1f} ms"
+                )
 
         state_frame = state_msg.header.frame_id or self._map_frame
         state_base_frame = state_msg.child_frame_id or self._base_frame
@@ -345,6 +381,11 @@ class CenterlinePreview(Node):
         if cone_frame not in {self._map_frame, self._base_frame, state_base_frame}:
             self._publish_stop("unsupported_cone_frame", stamp)
             return
+
+        wall_now_s = perf_counter()
+        if wall_now_s - self._last_plan_wall_s < self._planning_min_period_s:
+            return
+        self._last_plan_wall_s = wall_now_s
 
         pose = state_msg.pose.pose
 
@@ -357,7 +398,7 @@ class CenterlinePreview(Node):
                     x, y = _transform_xy_from_pose(cone_msg.point.x, cone_msg.point.y, pose)
                 cones.append(Cone(x, y, color))
 
-        timestamp_s = self._stamp_seconds(stamp)
+        timestamp_s = self._stamp_seconds(state_msg.header.stamp)
         linear_velocity = state_msg.twist.twist.linear
         state = VehicleState(
             x=pose.position.x,
@@ -406,7 +447,64 @@ class CenterlinePreview(Node):
                 f"(map window={self._stage_a_map_range_m:.1f} m)"
             )
         trajectory = self._planner.plan(planner_cones, state)
-        if self._stage_b_planner is not None:
+        stage_a_fallback_reason = ""
+        recoverable_stage_a_failures = {
+            "no_connected_forward_route",
+            "planning_deadline_exceeded",
+        }
+        if (
+            trajectory.emergency_stop
+            and trajectory.reason in recoverable_stage_a_failures
+            and self._planner_backend == "stage_a_then_c"
+            and self._stage_c_adapter is not None
+        ):
+            stage_a_fallback_reason = trajectory.reason
+            fallback = self._stage_c_adapter.verified_global_fallback(
+                state,
+                f"stage_a_{trajectory.reason}",
+                maximum_speed_mps=(
+                    self._stage_b_planner.config.maximum_speed_mps
+                    if self._stage_b_planner is not None
+                    else None
+                ),
+            )
+            trajectory = fallback.trajectory
+            self.get_logger().warning(
+                f"Stage A returned {stage_a_fallback_reason}; following the "
+                "verified forward Stage C C1 segment for this cycle"
+            )
+        if (
+            not trajectory.emergency_stop
+            and trajectory.points
+            and not stage_a_fallback_reason
+            and self._planner_backend == "stage_a_then_c"
+            and self._stage_c_adapter is not None
+        ):
+            nearest_path_distance_m = min(
+                math.hypot(point.x - state.x, point.y - state.y)
+                for point in trajectory.points
+            )
+            if nearest_path_distance_m > self._stage_a_maximum_start_distance_m:
+                stage_a_fallback_reason = (
+                    "path_too_far_from_vehicle_"
+                    f"{nearest_path_distance_m:.2f}m"
+                )
+                fallback = self._stage_c_adapter.verified_global_fallback(
+                    state,
+                    f"stage_a_{stage_a_fallback_reason}",
+                    maximum_speed_mps=(
+                        self._stage_b_planner.config.maximum_speed_mps
+                        if self._stage_b_planner is not None
+                        else None
+                    ),
+                )
+                trajectory = fallback.trajectory
+                self.get_logger().warning(
+                    "Stage A path starts "
+                    f"{nearest_path_distance_m:.2f} m from the vehicle; "
+                    "following the verified forward Stage C C1 segment"
+                )
+        if self._stage_b_planner is not None and not stage_a_fallback_reason:
             initial_speed_mps = state.speed_mps
             maximum_speed_mps = self._stage_b_planner.config.maximum_speed_mps
             # EUFS ground-truth odometry can report a few mm/s above the
@@ -473,20 +571,26 @@ class CenterlinePreview(Node):
         stage_b_diagnostics = getattr(
             self._stage_b_planner, "last_diagnostics", {}
         )
-        self._publish_status(
-            f"OK points={len(trajectory.points)} "
-            f"compute_ms={trajectory.compute_time_ms:.2f} "
-            f"tri={diagnostics.get('delaunay_edges', 0)} "
-            f"vor={diagnostics.get('voronoi_vertices', 0)} "
-            f"graph={diagnostics.get('graph_edges', 0)} "
-            f"nodes={diagnostics.get('selected_nodes', 0)} "
-            f"clearance_m={diagnostics.get('minimum_clearance_m', 'na')} "
-            f"body_clearance_m={diagnostics.get('minimum_body_clearance_m', 'na')} "
-            f"stage_b={stage_b_diagnostics.get('result', 'not_run')} "
-            f"stage_b_compute_ms={stage_b_diagnostics.get('compute_ms', 'na')} "
-            f"speed_min_mps={stage_b_diagnostics.get('minimum_speed_mps', 'na')} "
-            f"speed_max_mps={stage_b_diagnostics.get('maximum_speed_mps', 'na')}"
-        )
+        if stage_a_fallback_reason:
+            self._publish_status(
+                f"STAGE_A_GLOBAL_FALLBACK points={len(trajectory.points)} "
+                f"fallback_reason={stage_a_fallback_reason}"
+            )
+        else:
+            self._publish_status(
+                f"OK points={len(trajectory.points)} "
+                f"compute_ms={trajectory.compute_time_ms:.2f} "
+                f"tri={diagnostics.get('delaunay_edges', 0)} "
+                f"vor={diagnostics.get('voronoi_vertices', 0)} "
+                f"graph={diagnostics.get('graph_edges', 0)} "
+                f"nodes={diagnostics.get('selected_nodes', 0)} "
+                f"clearance_m={diagnostics.get('minimum_clearance_m', 'na')} "
+                f"body_clearance_m={diagnostics.get('minimum_body_clearance_m', 'na')} "
+                f"stage_b={stage_b_diagnostics.get('result', 'not_run')} "
+                f"stage_b_compute_ms={stage_b_diagnostics.get('compute_ms', 'na')} "
+                f"speed_min_mps={stage_b_diagnostics.get('minimum_speed_mps', 'na')} "
+                f"speed_max_mps={stage_b_diagnostics.get('maximum_speed_mps', 'na')}"
+            )
 
     def _on_stage_c_map(self, msg: ConeArrayWithCovariance) -> None:
         frame = msg.header.frame_id
@@ -528,11 +632,32 @@ class CenterlinePreview(Node):
         )
         config = self._stage_b_planner.config
         try:
-            self._stage_c_adapter = StageCRosAdapter(
+            # Keep a useful distance horizon at the conservative EUFS speed
+            # cap. A 1.5 s rollout covers only 2.25 m at 1.5 m/s; occasional
+            # slow planning cycles can let the follower consume that preview.
+            requested_horizon_s = float(
+                self.get_parameter("stage_c_mppi_horizon_s").value
+            )
+            stage_c_maximum_speed_mps = float(
+                self.get_parameter("stage_c_maximum_speed_mps").value
+            )
+            if (
+                not math.isfinite(stage_c_maximum_speed_mps)
+                or stage_c_maximum_speed_mps <= 0.0
+            ):
+                raise ValueError("stage_c_maximum_speed_mps must be finite and positive")
+            minimum_preview_m = float(
+                self.get_parameter("stage_c_minimum_local_preview_m").value
+            )
+            effective_horizon_s = max(
+                requested_horizon_s,
+                minimum_preview_m / stage_c_maximum_speed_mps,
+            )
+            self._stage_c_adapter = StageCAdapter(
                 self._stage_c_map_cones,
                 state,
                 envelope=config.envelope,
-                maximum_speed_mps=config.maximum_speed_mps,
+                maximum_speed_mps=stage_c_maximum_speed_mps,
                 stage_b_safety_factor=config.safety_factor,
                 wheelbase_m=float(self.get_parameter("stage_c_wheelbase_m").value),
                 maximum_steering_angle_rad=float(
@@ -546,6 +671,9 @@ class CenterlinePreview(Node):
                 maximum_cone_gap_m=float(
                     self.get_parameter("stage_c_maximum_cone_gap_m").value
                 ),
+                clearance_margin_m=float(
+                    self.get_parameter("stage_c_clearance_margin_m").value
+                ),
                 max_tightening_rounds=int(
                     self.get_parameter("stage_c_max_tightening_rounds").value
                 ),
@@ -553,15 +681,19 @@ class CenterlinePreview(Node):
                     self.get_parameter("stage_c_dense_spacing_m").value
                 ),
                 mppi_samples=int(self.get_parameter("stage_c_mppi_samples").value),
-                mppi_horizon_s=float(
-                    self.get_parameter("stage_c_mppi_horizon_s").value
-                ),
+                mppi_horizon_s=effective_horizon_s,
+                minimum_local_preview_m=minimum_preview_m,
                 mppi_deadline_ms=float(
                     self.get_parameter("stage_c_mppi_deadline_ms").value
                 ),
                 local_stage_b_maximum_cycle_time_ms=float(
                     self.get_parameter(
                         "stage_c_stage_b_maximum_cycle_time_ms"
+                    ).value
+                ),
+                reference_start_speed_mps=float(
+                    self.get_parameter(
+                        "stage_c_reference_start_speed_mps"
                     ).value
                 ),
             )
@@ -681,6 +813,8 @@ class CenterlinePreview(Node):
             if result.diagnostics.get("mode") == "global_fallback"
             else "STAGE_C_OK"
         )
+        fallback_reason = result.diagnostics.get("fallback_reason")
+        fallback_status = f" fallback_reason={fallback_reason}" if fallback_reason else ""
         self._publish_status(
             f"{status} points={len(trajectory.points)} "
             f"mppi_compute_ms={result.diagnostics.get('compute_ms', 'na')} "
@@ -688,6 +822,7 @@ class CenterlinePreview(Node):
             f"min_clearance_m={result.diagnostics.get('min_footprint_clearance_m', 'na')} "
             f"total_compute_ms={total_compute_ms:.2f} "
             f"stage_b_compute_ms={result.diagnostics.get('stage_b_compute_ms', 'na')}"
+            f"{fallback_status}"
         )
 
     @staticmethod
